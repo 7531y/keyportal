@@ -1,0 +1,21 @@
+KeyPortal
+
+This project is based on QuantumNous/new-api.
+Upstream: https://github.com/QuantumNous/new-api
+Pinned source: 48a6c87f9e7757fdc58e5be9bcb4f8281ad0dfd0
+Upstream release label: v1.0.0-rc.49
+
+The included customized New API source files and patches retain upstream
+copyright notices. The GNU Affero General Public License version 3 is
+included in LICENSE. Existing third-party notices and license terms remain
+applicable to their respective components; importing upstream source retains
+the upstream source tree and its notices.
+
+KeyPortal adds a local prepaid development workflow, accounting and
+reconciliation changes, provider adapters, tests and a customized interface.
+It is not an official QuantumNous, Ctyun or Volcengine product. Provider and
+project names identify integration targets, not endorsement or ownership.
+
+The publication is a source-only development snapshot. No provider credential,
+customer database, private bill, original private Git history, production
+binary or generated media is distributed in this repository.

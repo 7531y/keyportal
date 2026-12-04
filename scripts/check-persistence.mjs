@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { LocalApi } from './local-api.mjs';
+const root = 'D:/CodexData/KeyPortal-Public';
+const report = JSON.parse(readFileSync(`${root}/test/gateway-report.json`, 'utf8'));
+assert.ok(report.persistence, 'Integration run must complete before persistence verification');
+const credentials = JSON.parse(readFileSync(`${root}/secrets/local-accounts.json`, 'utf8'));
+const customer = new LocalApi();
+await customer.login(credentials.customer);
+const user = (await customer.ok('GET', '/api/user/self')).data;
+assert.equal(user.quota, report.persistence.quota);
+const tasks = (await customer.ok('GET', '/api/task/self?p=1&page_size=100')).data;
+const items = Array.isArray(tasks) ? tasks : tasks.items;
+for (const id of report.persistence.taskIds) assert.ok(items.some(task => task.task_id === id && task.status === 'SUCCESS'), 'Completed task must survive gateway restart');
+const status = (await customer.ok('GET', '/api/status')).data;
+assert.equal(status.register_enabled, false);
+writeFileSync(`${root}/test/persistence-report.json`, JSON.stringify({ passed: true, checks: ['customer login', 'quota unchanged', 'four completed tasks retained', 'registration stays closed'], date: new Date().toISOString() }, null, 2));
+console.log('PASS restart preserves customer login, balance, completed tasks and closed registration');

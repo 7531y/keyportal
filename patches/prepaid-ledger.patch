@@ -1,0 +1,2001 @@
+--- a/main.go
++++ b/main.go
+@@ -113,6 +113,7 @@
+ 	// 热更新配置
+ 	go model.SyncOptions(common.SyncFrequency)
+ 	go controller.SyncTaskPlugins()
++	go service.RunKPTaskPolling()
+ 
+ 	// 周期性重载授权策略，保证多节点/多 master 部署下权限变更能传播到每个实例
+ 	go authz.StartPolicySync(common.SyncFrequency)
+--- a/model/main.go
++++ b/model/main.go
+@@ -323,6 +323,10 @@
+ }
+ 
+ func migrateDB() error {
++	if err := KPMigrate(DB); err != nil {
++		return err
++	}
++	KPReady.Store(true)
+ 	if err := migrateTokenKeyUniqueness(DB); err != nil {
+ 		return err
+ 	}
+--- a/model/token.go
++++ b/model/token.go
+@@ -222,14 +222,27 @@
+ }
+ 
+ func ValidateUserToken(key string) (token *Token, err error) {
++	return ValidateUserTokenForRoute(key, false, false)
++}
++
++// Exhaustion is an admission limit, not credential revocation. Only explicitly
++// recognized read routes may ignore it. Opt-in prepaid tasks use the exact CNY
++// ledger instead of native quota, while retaining all credential restrictions.
++func ValidateUserTokenForRoute(key string, readPaidTask, prepaidRoute bool) (token *Token, err error) {
+ 	if key == "" {
+ 		return nil, ErrTokenNotProvided
+ 	}
+ 	token, err = GetTokenByKey(key, false)
+ 	if err == nil {
+-		if token.Status == common.TokenStatusExhausted ||
+-			token.Status == common.TokenStatusExpired ||
+-			token.Status != common.TokenStatusEnabled {
++		ignoreQuota := readPaidTask
++		if prepaidRoute {
++			prepaid, lookupErr := KPIsPrepaid(token.UserId)
++			if lookupErr != nil {
++				return token, fmt.Errorf("%w: prepaid lookup failed", ErrDatabase)
++			}
++			ignoreQuota = ignoreQuota || prepaid
++		}
++		if token.Status != common.TokenStatusEnabled && !(ignoreQuota && token.Status == common.TokenStatusExhausted) {
+ 			return token, ErrTokenInvalid
+ 		}
+ 		if token.ExpiredTime != -1 && token.ExpiredTime < common.GetTimestamp() {
+@@ -242,7 +255,7 @@
+ 			}
+ 			return token, ErrTokenInvalid
+ 		}
+-		if !token.UnlimitedQuota && token.RemainQuota <= 0 {
++		if !ignoreQuota && !token.UnlimitedQuota && token.RemainQuota <= 0 {
+ 			if !common.RedisEnabled {
+ 				token.Status = common.TokenStatusExhausted
+ 				err := token.SelectUpdate()
+--- /dev/null
++++ b/model/keyportal.go
+@@ -0,0 +1,488 @@
++package model
++
++// KeyPortal's opt-in prepaid accounts use this ledger exclusively. Native
++// quota remains untouched for legacy/mock accounts and is never mirrored here.
++// Decimal strings retain NUMERIC(38,12) semantics on SQLite as well as the
++// server databases; arithmetic never passes through an IEEE-754 value.
++import (
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"regexp"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/google/uuid"
++	"github.com/shopspring/decimal"
++	"gorm.io/gorm"
++)
++
++var KPReady atomic.Bool
++var kpMoneyPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,25})(\.[0-9]{1,12})?$`)
++var kpReferencePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{7,119}$`)
++var kpMaxMoney = decimal.RequireFromString("99999999999999999999999999.999999999999")
++var KPModels = []string{"cdance2.5-0807", "cdance2.0-0807", "cdance2.0-fast-0807", "cdance2.0-mini-0807"}
++var ErrKPConflict = errors.New("Concurrent ledger update; retry with the same reference")
++
++type KPWallet struct {
++	UserID   int    `json:"user_id" gorm:"primaryKey;autoIncrement:false"`
++	Balance  string `json:"balance" gorm:"type:varchar(40);not null"`
++	Held     string `json:"held" gorm:"type:varchar(40);not null"`
++	Spent    string `json:"spent" gorm:"type:varchar(40);not null"`
++	Frozen   bool   `json:"frozen"`
++	TestOnly bool   `json:"test_only"`
++	Revision int64  `json:"-"`
++}
++type KPKeyLimit struct {
++	TokenID int    `json:"token_id" gorm:"primaryKey;autoIncrement:false"`
++	UserID  int    `json:"user_id" gorm:"index;not null"`
++	Limit   string `json:"limit" gorm:"type:varchar(40);not null"`
++	Held    string `json:"held" gorm:"type:varchar(40);not null"`
++	Spent   string `json:"spent" gorm:"type:varchar(40);not null"`
++}
++type KPPrice struct {
++	ID             int    `json:"id" gorm:"primaryKey"`
++	Model          string `json:"model" gorm:"type:varchar(100);index;not null"`
++	CostPerMillion string `json:"cost_per_million" gorm:"type:varchar(40);not null"`
++	SalePerMillion string `json:"sale_per_million" gorm:"type:varchar(40);not null"`
++	ReserveTokens  int64  `json:"reserve_tokens"`
++	Evidence       string `json:"evidence" gorm:"type:text"`
++	CreatedAt      int64  `json:"created_at"`
++	ActorID        int    `json:"actor_id"`
++}
++type KPEntry struct {
++	ID           int64  `json:"id" gorm:"primaryKey"`
++	EventID      string `json:"event_id" gorm:"type:varchar(80);uniqueIndex;not null"`
++	UserID       int    `json:"user_id" gorm:"index;not null"`
++	Kind         string `json:"kind" gorm:"type:varchar(32)"`
++	Amount       string `json:"amount" gorm:"type:varchar(40)"`
++	HeldDelta    string `json:"held_delta" gorm:"type:varchar(40)"`
++	BalanceAfter string `json:"balance_after" gorm:"type:varchar(40)"`
++	HeldAfter    string `json:"held_after" gorm:"type:varchar(40)"`
++	TaskID       string `json:"task_id" gorm:"type:varchar(64);index"`
++	Reference    string `json:"reference" gorm:"type:varchar(160)"`
++	ActorID      int    `json:"actor_id"`
++	CreatedAt    int64  `json:"created_at" gorm:"index"`
++}
++type KPTask struct {
++	ID             string `json:"id" gorm:"primaryKey;type:varchar(64)"`
++	UserID         int    `json:"user_id" gorm:"index;not null"`
++	TokenID        int    `json:"token_id"`
++	RequestKey     string `json:"-" gorm:"type:varchar(64);uniqueIndex;not null"`
++	BodyHash       string `json:"-" gorm:"type:varchar(64)"`
++	Model          string `json:"model" gorm:"type:varchar(100)"`
++	PriceID        int    `json:"price_id"`
++	CostPerMillion string `json:"cost_per_million" gorm:"type:varchar(40)"`
++	SalePerMillion string `json:"sale_per_million" gorm:"type:varchar(40)"`
++	ReserveTokens  int64  `json:"reserve_tokens"`
++	Hold           string `json:"hold" gorm:"type:varchar(40)"`
++	Charge         string `json:"charge" gorm:"type:varchar(40)"`
++	Cost           string `json:"cost" gorm:"type:varchar(40)"`
++	Tokens         int64  `json:"total_tokens"`
++	Status         string `json:"status" gorm:"type:varchar(32);index"`
++	Settled        bool   `json:"settled"`
++	UpstreamID     string `json:"-" gorm:"type:varchar(200)"`
++	OutputURL      string `json:"video_url,omitempty" gorm:"type:text"`
++	Reason         string `json:"reason" gorm:"type:varchar(240)"`
++	CreatedAt      int64  `json:"created_at" gorm:"index"`
++	UpdatedAt      int64  `json:"updated_at"`
++}
++
++func KPMigrate(db *gorm.DB) error {
++	if err := db.AutoMigrate(&KPWallet{}, &KPKeyLimit{}, &KPPrice{}, &KPEntry{}, &KPTask{}, &KPUpstreamBinding{}, &KPReconciliation{}); err != nil {
++		return err
++	}
++	var tasks []KPTask
++	if err := db.Where("upstream_id <> ?", "").Find(&tasks).Error; err != nil {
++		return err
++	}
++	return db.Transaction(func(tx *gorm.DB) error {
++		for _, task := range tasks {
++			if err := kpBindUpstream(tx, task.ID, task.UpstreamID); err != nil {
++				return err
++			}
++		}
++		return nil
++	})
++}
++func KPAmount(s string) (decimal.Decimal, error) {
++	if !kpMoneyPattern.MatchString(s) {
++		return decimal.Zero, errors.New("Amount must be a nonnegative decimal string with at most 12 decimal places")
++	}
++	d, err := decimal.NewFromString(s)
++	if err != nil || d.GreaterThan(kpMaxMoney) {
++		return decimal.Zero, errors.New("Amount out of range")
++	}
++	return d, nil
++}
++func kpFormat(d decimal.Decimal) (string, error) {
++	if d.IsNegative() || d.GreaterThan(kpMaxMoney) || !d.Equal(d.Truncate(12)) {
++		return "", errors.New("Ledger amount out of range")
++	}
++	return d.StringFixed(12), nil
++}
++func kpDecimal(s string) decimal.Decimal { return decimal.RequireFromString(s) }
++func KPAvailable(w KPWallet) string {
++	return kpDecimal(w.Balance).Sub(kpDecimal(w.Held)).StringFixed(12)
++}
++func KPIsPrepaid(userID int) (bool, error) {
++	if !KPReady.Load() {
++		return false, nil
++	}
++	var count int64
++	err := DB.Model(&KPWallet{}).Where("user_id = ?", userID).Count(&count).Error
++	return count > 0, err
++}
++func KPEnable(userID int) error {
++	return DB.Transaction(func(tx *gorm.DB) error {
++		var user User
++		if err := lockForUpdate(tx).First(&user, userID).Error; err != nil {
++			return err
++		}
++		var existing KPWallet
++		if err := tx.First(&existing, "user_id = ?", userID).Error; err == nil {
++			return nil
++		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
++			return err
++		}
++		// Explicit activation only: never silently convert an existing wallet.
++		if user.Role != common.RoleCommonUser || user.Quota != 0 || user.UsedQuota != 0 || user.RequestCount != 0 {
++			return errors.New("Prepaid activation requires a new empty customer account")
++		}
++		return tx.Create(&KPWallet{UserID: userID, Balance: "0.000000000000", Held: "0.000000000000", Spent: "0.000000000000", TestOnly: true}).Error
++	})
++}
++func kpLockWallet(tx *gorm.DB, userID int) (*KPWallet, error) {
++	var w KPWallet
++	if err := lockForUpdate(tx).First(&w, "user_id = ?", userID).Error; err != nil {
++		return nil, err
++	}
++	return &w, nil
++}
++func kpSaveWallet(tx *gorm.DB, w *KPWallet) error {
++	// Optimistic revision additionally protects SQLite, which has no FOR UPDATE.
++	result := tx.Model(&KPWallet{}).Where("user_id = ? AND revision = ?", w.UserID, w.Revision).Updates(map[string]any{"balance": w.Balance, "held": w.Held, "spent": w.Spent, "frozen": w.Frozen, "revision": w.Revision + 1})
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return ErrKPConflict
++	}
++	w.Revision++
++	return nil
++}
++func kpEntry(tx *gorm.DB, w *KPWallet, kind, event, amount, held, task, reference string, actor int) error {
++	return tx.Create(&KPEntry{EventID: event, UserID: w.UserID, Kind: kind, Amount: amount, HeldDelta: held, BalanceAfter: w.Balance, HeldAfter: w.Held, TaskID: task, Reference: reference, ActorID: actor, CreatedAt: time.Now().Unix()}).Error
++}
++func KPCredit(userID, actor int, amount, reference string) error {
++	value, err := KPAmount(amount)
++	if err != nil {
++		return err
++	}
++	if !value.IsPositive() {
++		return errors.New("Credit must be positive")
++	}
++	if !kpReferencePattern.MatchString(reference) {
++		return errors.New("A stable receipt reference of 8 to 120 ASCII characters is required")
++	}
++	event := fmt.Sprintf("credit:%x", sha256.Sum256([]byte(reference)))
++	return DB.Transaction(func(tx *gorm.DB) error {
++		w, err := kpLockWallet(tx, userID)
++		if err != nil {
++			return err
++		}
++		var old KPEntry
++		if err = tx.First(&old, "event_id = ?", event).Error; err == nil {
++			if old.UserID != userID || old.Amount != value.StringFixed(12) {
++				return errors.New("Receipt reference already belongs to a different credit")
++			}
++			return nil
++		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
++			return err
++		}
++		w.Balance, err = kpFormat(kpDecimal(w.Balance).Add(value))
++		if err != nil {
++			return err
++		}
++		if err = kpSaveWallet(tx, w); err != nil {
++			return err
++		}
++		return kpEntry(tx, w, "test_credit", event, value.StringFixed(12), "0.000000000000", "", reference, actor)
++	})
++}
++func KPFreeze(userID, actor int, frozen bool) error {
++	return DB.Transaction(func(tx *gorm.DB) error {
++		w, err := kpLockWallet(tx, userID)
++		if err != nil {
++			return err
++		}
++		if w.Frozen == frozen {
++			return nil
++		}
++		w.Frozen = frozen
++		if err = kpSaveWallet(tx, w); err != nil {
++			return err
++		}
++		return kpEntry(tx, w, "freeze", "freeze:"+uuid.NewString(), "0.000000000000", "0.000000000000", "", fmt.Sprintf("frozen=%t", frozen), actor)
++	})
++}
++func KPSetKeyLimit(userID, tokenID int, limit string) error {
++	value, err := KPAmount(limit)
++	if err != nil {
++		return err
++	}
++	return DB.Transaction(func(tx *gorm.DB) error {
++		w, err := kpLockWallet(tx, userID)
++		if err != nil {
++			return err
++		}
++		var token Token
++		if err = tx.First(&token, "id = ? AND user_id = ?", tokenID, userID).Error; err != nil {
++			return err
++		}
++		var k KPKeyLimit
++		err = tx.First(&k, "token_id = ? AND user_id = ?", tokenID, userID).Error
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			k = KPKeyLimit{TokenID: tokenID, UserID: userID, Held: "0.000000000000", Spent: "0.000000000000"}
++		} else if err != nil {
++			return err
++		}
++		if value.LessThan(kpDecimal(k.Held).Add(kpDecimal(k.Spent))) {
++			return errors.New("Key limit cannot be below spent plus reserved funds")
++		}
++		k.Limit = value.StringFixed(12)
++		if err = kpSaveWallet(tx, w); err != nil {
++			return err
++		}
++		return tx.Save(&k).Error
++	})
++}
++func KPAddPrice(p *KPPrice) error {
++	found := false
++	for _, name := range KPModels {
++		if p.Model == name {
++			found = true
++		}
++	}
++	cost, err := KPAmount(p.CostPerMillion)
++	if err != nil {
++		return err
++	}
++	sale, err := KPAmount(p.SalePerMillion)
++	if err != nil {
++		return err
++	}
++	if !cost.Equal(cost.Truncate(6)) || !sale.Equal(sale.Truncate(6)) {
++		return errors.New("Per-million prices support at most 6 fractional places so each token remains exact at 12-place precision")
++	}
++	if !found || !cost.IsPositive() || !sale.IsPositive() || p.ReserveTokens < 108900 || p.ReserveTokens > 1000000 || len(strings.TrimSpace(p.Evidence)) < 8 || len(p.Evidence) > 1000 {
++		return errors.New("Invalid price or missing price evidence")
++	}
++	p.ID = 0
++	p.CostPerMillion = cost.StringFixed(12)
++	p.SalePerMillion = sale.StringFixed(12)
++	p.CreatedAt = time.Now().Unix()
++	return DB.Create(p).Error
++}
++func KPReserve(userID, tokenID int, modelName, reference, bodyHash string) (*KPTask, bool, error) {
++	if !kpReferencePattern.MatchString(reference) {
++		return nil, false, errors.New("Idempotency-Key must contain 8 to 120 ASCII reference characters")
++	}
++	requestKey := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%s", userID, reference))))
++	var result KPTask
++	created := false
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		w, err := kpLockWallet(tx, userID)
++		if err != nil {
++			return err
++		}
++		if err = tx.First(&result, "request_key = ?", requestKey).Error; err == nil {
++			if result.BodyHash != bodyHash || result.TokenID != tokenID {
++				return errors.New("Idempotency-Key was used for another request")
++			}
++			return nil
++		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
++			return err
++		}
++		var user User
++		if err = tx.First(&user, userID).Error; err != nil {
++			return err
++		}
++		if w.Frozen || user.Status != common.UserStatusEnabled {
++			return errors.New("Prepaid account is frozen")
++		}
++		var unresolved int64
++		if err = tx.Model(&KPTask{}).Where("user_id = ? AND status IN ?", userID, []string{"submitting", "needs_reconciliation"}).Count(&unresolved).Error; err != nil {
++			return err
++		}
++		if unresolved > 0 {
++			return errors.New("An earlier request needs reconciliation")
++		}
++		var token Token
++		if err = tx.First(&token, "id = ? AND user_id = ?", tokenID, userID).Error; err != nil {
++			return err
++		}
++		if token.Status != common.TokenStatusEnabled && token.Status != common.TokenStatusExhausted {
++			return errors.New("Key is not active")
++		}
++		if token.ExpiredTime != -1 && token.ExpiredTime <= time.Now().Unix() {
++			return errors.New("Key has expired")
++		}
++		if token.ModelLimitsEnabled && !token.GetModelLimitsMap()[modelName] {
++			return errors.New("Model is not permitted for this Key")
++		}
++		var k KPKeyLimit
++		if err = tx.First(&k, "token_id = ? AND user_id = ?", tokenID, userID).Error; err != nil {
++			return errors.New("Set a CNY limit for this Key before calling the API")
++		}
++		var p KPPrice
++		if err = tx.Where("model = ?", modelName).Order("id desc").First(&p).Error; err != nil {
++			return errors.New("Model has no configured price")
++		}
++		hold := kpDecimal(p.SalePerMillion).Mul(decimal.NewFromInt(p.ReserveTokens)).Div(decimal.NewFromInt(1000000))
++		holdText, err := kpFormat(hold)
++		if err != nil {
++			return err
++		}
++		if kpDecimal(w.Balance).Sub(kpDecimal(w.Held)).LessThan(hold) {
++			return errors.New("Insufficient prepaid balance")
++		}
++		if kpDecimal(k.Limit).Sub(kpDecimal(k.Spent)).Sub(kpDecimal(k.Held)).LessThan(hold) {
++			return errors.New("Key CNY limit exceeded")
++		}
++		w.Held, err = kpFormat(kpDecimal(w.Held).Add(hold))
++		if err != nil {
++			return err
++		}
++		k.Held, err = kpFormat(kpDecimal(k.Held).Add(hold))
++		if err != nil {
++			return err
++		}
++		if err = kpSaveWallet(tx, w); err != nil {
++			return err
++		}
++		if err = tx.Save(&k).Error; err != nil {
++			return err
++		}
++		result = KPTask{ID: "kpt_" + strings.ReplaceAll(uuid.NewString(), "-", ""), UserID: userID, TokenID: tokenID, RequestKey: requestKey, BodyHash: bodyHash, Model: modelName, PriceID: p.ID, CostPerMillion: p.CostPerMillion, SalePerMillion: p.SalePerMillion, ReserveTokens: p.ReserveTokens, Hold: holdText, Charge: "0.000000000000", Cost: "0.000000000000", Status: "submitting", CreatedAt: time.Now().Unix(), UpdatedAt: time.Now().Unix()}
++		if err = tx.Create(&result).Error; err != nil {
++			return err
++		}
++		if err = kpEntry(tx, w, "reserve", "reserve:"+result.ID, "0.000000000000", holdText, result.ID, "", 0); err != nil {
++			return err
++		}
++		created = true
++		return nil
++	})
++	return &result, created, err
++}
++func KPAccept(id, upstreamID string) error {
++	return DB.Transaction(func(tx *gorm.DB) error {
++		if err := kpBindUpstream(tx, id, upstreamID); err != nil {
++			return err
++		}
++		r := tx.Model(&KPTask{}).Where("id = ? AND status = ? AND settled = ?", id, "submitting", false).Updates(map[string]any{"upstream_id": upstreamID, "status": "queued", "updated_at": time.Now().Unix()})
++		if r.Error != nil {
++			return r.Error
++		}
++		if r.RowsAffected != 1 {
++			return ErrKPConflict
++		}
++		return nil
++	})
++}
++func KPMarkUncertain(id, reason string) error {
++	return DB.Model(&KPTask{}).Where("id = ? AND settled = ?", id, false).Updates(map[string]any{"status": "needs_reconciliation", "reason": reason, "updated_at": time.Now().Unix()}).Error
++}
++
++// Zero-cost release requires explicit evidence (e.g. the local budget bridge
++// rejected before forwarding). Upstream failures alone are NOT that evidence.
++func KPFinish(taskID string, tokens int64, outputURL, evidence string, zeroCost bool, actors ...int) error {
++	var snapshot KPTask
++	if err := DB.First(&snapshot, "id = ?", taskID).Error; err != nil {
++		return err
++	}
++	if zeroCost && len(strings.TrimSpace(evidence)) < 8 {
++		return errors.New("Verified zero-cost evidence is required")
++	}
++	if !zeroCost && (tokens <= 0 || tokens > snapshot.ReserveTokens) {
++		return KPMarkUncertain(taskID, "Usage absent or exceeds reserved bound; reconcile before release")
++	}
++	return DB.Transaction(func(tx *gorm.DB) error {
++		w, err := kpLockWallet(tx, snapshot.UserID)
++		if err != nil {
++			return err
++		}
++		var task KPTask
++		if err = lockForUpdate(tx).First(&task, "id = ?", taskID).Error; err != nil {
++			return err
++		}
++		if task.Settled {
++			return nil
++		}
++		if !zeroCost && task.Status == "needs_reconciliation" {
++			return errors.New("Automatic settlement is paused for reconciliation")
++		}
++		var k KPKeyLimit
++		if err = tx.First(&k, "token_id = ?", task.TokenID).Error; err != nil {
++			return err
++		}
++		charge, cost := decimal.Zero, decimal.Zero
++		status, kind := "failed", "release"
++		if !zeroCost {
++			charge = kpDecimal(task.SalePerMillion).Mul(decimal.NewFromInt(tokens)).Div(decimal.NewFromInt(1000000))
++			cost = kpDecimal(task.CostPerMillion).Mul(decimal.NewFromInt(tokens)).Div(decimal.NewFromInt(1000000))
++			status, kind = "succeeded", "settle"
++		}
++		task.Charge, err = kpFormat(charge)
++		if err != nil {
++			return err
++		}
++		task.Cost, err = kpFormat(cost)
++		if err != nil {
++			return err
++		}
++		w.Balance, err = kpFormat(kpDecimal(w.Balance).Sub(charge))
++		if err != nil {
++			return err
++		}
++		w.Spent, err = kpFormat(kpDecimal(w.Spent).Add(charge))
++		if err != nil {
++			return err
++		}
++		w.Held, err = kpFormat(kpDecimal(w.Held).Sub(kpDecimal(task.Hold)))
++		if err != nil {
++			return err
++		}
++		k.Spent, err = kpFormat(kpDecimal(k.Spent).Add(charge))
++		if err != nil {
++			return err
++		}
++		k.Held, err = kpFormat(kpDecimal(k.Held).Sub(kpDecimal(task.Hold)))
++		if err != nil {
++			return err
++		}
++		task.Tokens = tokens
++		task.Status = status
++		task.Settled = true
++		task.OutputURL = outputURL
++		task.Reason = evidence
++		task.UpdatedAt = time.Now().Unix()
++		if err = kpSaveWallet(tx, w); err != nil {
++			return err
++		}
++		if err = tx.Save(&k).Error; err != nil {
++			return err
++		}
++		if err = tx.Save(&task).Error; err != nil {
++			return err
++		}
++		actor := 0
++		if len(actors) > 0 {
++			actor = actors[0]
++		}
++		return kpEntry(tx, w, kind, "finish:"+task.ID, charge.Neg().StringFixed(12), kpDecimal(task.Hold).Neg().StringFixed(12), task.ID, evidence, actor)
++	})
++}
+--- /dev/null
++++ b/model/keyportal_test.go
+@@ -0,0 +1,205 @@
++package model
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/glebarez/sqlite"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/driver/mysql"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++	"gorm.io/gorm/logger"
++	"gorm.io/gorm/schema"
++)
++
++func TestKeyPortalLedgerDatabaseMatrix(t *testing.T) {
++	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
++		t.Run(dialect, func(t *testing.T) {
++			dsn := os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
++			if dialect != "sqlite" && dsn == "" {
++				t.Skip("Real database DSN not configured")
++			}
++			prefix := "kpcheck_" + strings.ReplaceAll(common.GetUUID(), "-", "")[:12] + "_"
++			config := &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: prefix}, Logger: logger.Default.LogMode(logger.Silent)}
++			var db *gorm.DB
++			var err error
++			switch dialect {
++			case "mysql":
++				db, err = gorm.Open(mysql.Open(dsn), config)
++			case "postgres":
++				db, err = gorm.Open(postgres.Open(dsn), config)
++			default:
++				db, err = gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "ledger.db")), config)
++			}
++			require.NoError(t, err)
++			sqlDB, err := db.DB()
++			require.NoError(t, err)
++			sqlDB.SetMaxOpenConns(8)
++			oldDB, oldType, oldReady := DB, common.MainDatabaseType(), KPReady.Load()
++			DB = db
++			common.SetMainDatabaseType(common.DatabaseType(dialect))
++			initCol()
++			KPReady.Store(true)
++			t.Cleanup(func() {
++				// This run's unique table prefix prevents touching another test or app DB.
++				require.NoError(t, db.Migrator().DropTable(&KPReconciliation{}, &KPUpstreamBinding{}, &KPTask{}, &KPEntry{}, &KPPrice{}, &KPKeyLimit{}, &KPWallet{}, &Token{}, &User{}))
++				DB = oldDB
++				common.SetMainDatabaseType(oldType)
++				initCol()
++				KPReady.Store(oldReady)
++				_ = sqlDB.Close()
++			})
++			// Fresh migration and repeat, followed by an upgrade with representative
++			// pre-existing native balances/keys that must not be converted.
++			require.NoError(t, KPMigrate(db))
++			require.NoError(t, KPMigrate(db))
++			require.NoError(t, db.AutoMigrate(&User{}, &Token{}))
++			legacy := User{Username: "legacy", Password: "unused", Quota: 997000, UsedQuota: 18000, RequestCount: 36, Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "legacy"}
++			require.NoError(t, db.Create(&legacy).Error)
++			legacyKey := Token{UserId: legacy.Id, Key: "legacy-secret", RemainQuota: 1234, Status: common.TokenStatusEnabled, ExpiredTime: -1}
++			require.NoError(t, db.Create(&legacyKey).Error)
++			require.NoError(t, KPMigrate(db))
++			require.NoError(t, KPMigrate(db))
++			require.NoError(t, db.First(&legacy, legacy.Id).Error)
++			require.Equal(t, 997000, legacy.Quota)
++			require.NoError(t, db.First(&legacyKey, legacyKey.Id).Error)
++			require.Equal(t, 1234, legacyKey.RemainQuota)
++			require.Error(t, KPEnable(legacy.Id))
++			create := func(name string) (User, Token) {
++				u := User{Username: name, Password: "unused", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: name}
++				require.NoError(t, db.Create(&u).Error)
++				require.NoError(t, KPEnable(u.Id))
++				k := Token{UserId: u.Id, Key: name + "-credential", Status: common.TokenStatusEnabled, ExpiredTime: -1, ModelLimitsEnabled: true, ModelLimits: KPModels[0]}
++				require.NoError(t, db.Create(&k).Error)
++				return u, k
++			}
++			a, keyA := create("prepaid-a")
++			b, keyB := create("prepaid-b")
++			require.NoError(t, KPCredit(a.Id, 1, "21.000000000001", "test-receipt-a"))
++			require.NoError(t, KPCredit(a.Id, 1, "21.000000000001", "test-receipt-a"))
++			require.Error(t, KPCredit(a.Id, 1, "22", "test-receipt-a"))
++			require.Error(t, KPCredit(b.Id, 1, "21.000000000001", "test-receipt-a"))
++			require.Error(t, KPSetKeyLimit(b.Id, keyA.Id, "20"))
++			require.NoError(t, KPSetKeyLimit(a.Id, keyA.Id, "21"))
++			price := KPPrice{Model: KPModels[0], CostPerMillion: "70", SalePerMillion: "70", ReserveTokens: 150000, Evidence: "Verified provider price fixture"}
++			require.NoError(t, KPAddPrice(&price))
++			originalPriceID := price.ID
++			task, created, err := KPReserve(a.Id, keyA.Id, price.Model, "idempotency-a", "body-a")
++			require.NoError(t, err)
++			require.True(t, created)
++			require.Equal(t, "10.500000000000", task.Hold)
++			repeat, fresh, err := KPReserve(a.Id, keyA.Id, price.Model, "idempotency-a", "body-a")
++			require.NoError(t, err)
++			require.False(t, fresh)
++			require.Equal(t, task.ID, repeat.ID)
++			_, _, err = KPReserve(a.Id, keyA.Id, price.Model, "idempotency-a", "changed")
++			require.Error(t, err)
++			require.NoError(t, KPAccept(task.ID, "provider-a"))
++			price.SalePerMillion = "80"
++			require.NoError(t, KPAddPrice(&price))
++			require.NoError(t, KPFinish(task.ID, 108900, "https://example.invalid/video.mp4", "trusted success", false))
++			require.NoError(t, KPFinish(task.ID, 108900, "https://example.invalid/video.mp4", "repeat completion", false))
++			var stored KPTask
++			require.NoError(t, db.First(&stored, "id = ?", task.ID).Error)
++			assert.Equal(t, originalPriceID, stored.PriceID)
++			assert.Equal(t, "7.623000000000", stored.Charge)
++			var w KPWallet
++			require.NoError(t, db.First(&w, "user_id = ?", a.Id).Error)
++			assert.Equal(t, "13.377000000001", w.Balance)
++			assert.Equal(t, "0.000000000000", w.Held)
++			require.NoError(t, KPFreeze(a.Id, 1, true))
++			require.NoError(t, KPCredit(a.Id, 1, "1", "credit-while-frozen"))
++			_, _, err = KPReserve(a.Id, keyA.Id, price.Model, "blocked-freeze", "body-f")
++			require.Error(t, err)
++			require.NoError(t, KPFreeze(a.Id, 1, false))
++			pending, _, err := KPReserve(a.Id, keyA.Id, price.Model, "pending-unknown", "body-u")
++			require.NoError(t, err)
++			require.NoError(t, KPMarkUncertain(pending.ID, "Network outcome unknown"))
++			_, _, err = KPReserve(a.Id, keyA.Id, price.Model, "pending-blocked", "body-u2")
++			require.Error(t, err)
++			require.Error(t, KPFinish(pending.ID, 0, "", "", true))
++			require.NoError(t, KPFinish(pending.ID, 0, "", "Verified not forwarded fixture", true, 1))
++			require.NoError(t, KPFinish(pending.ID, 0, "", "Repeated zero charge evidence", true, 1))
++			require.NoError(t, db.First(&w, "user_id = ?", a.Id).Error)
++			assert.Equal(t, "14.377000000001", w.Balance)
++			assert.Equal(t, "0.000000000000", w.Held)
++			// Account and Key preauthorization are one DB transaction. Distinct Keys
++			// contend for the exact one-request balance using separate SQL connections.
++			price.SalePerMillion = "70"
++			require.NoError(t, KPAddPrice(&price))
++			require.NoError(t, KPCredit(b.Id, 1, "10.5", "test-receipt-b"))
++			require.NoError(t, KPSetKeyLimit(b.Id, keyB.Id, "50"))
++			other := Token{UserId: b.Id, Key: "other-key", Status: common.TokenStatusEnabled, ExpiredTime: -1}
++			require.NoError(t, db.Create(&other).Error)
++			require.NoError(t, KPSetKeyLimit(b.Id, other.Id, "50"))
++			var wg sync.WaitGroup
++			start := make(chan struct{})
++			results := make(chan *KPTask, 2)
++			for i, k := range []Token{keyB, other} {
++				wg.Add(1)
++				go func(i int, k Token) {
++					defer wg.Done()
++					<-start
++					task, _, e := KPReserve(b.Id, k.Id, price.Model, fmt.Sprintf("race-request-%d", i), fmt.Sprintf("body-%d", i))
++					if e == nil {
++						results <- task
++					}
++				}(i, k)
++			}
++			close(start)
++			wg.Wait()
++			close(results)
++			require.Len(t, results, 1)
++			winning := <-results
++			require.NoError(t, KPAccept(winning.ID, "race-provider"))
++			require.NoError(t, KPFinish(winning.ID, 108900, "https://example.invalid/result", "success after race", false))
++			w = KPWallet{}
++			require.NoError(t, db.First(&w, "user_id = ?", b.Id).Error)
++			assert.Equal(t, "2.877000000000", w.Balance)
++			// Repeat migration over populated tables and verify immutable events.
++			// Actual process-restart coverage belongs to the HTTP acceptance run.
++			var events int64
++			require.NoError(t, db.Model(&KPEntry{}).Where("event_id = ?", "finish:"+winning.ID).Count(&events).Error)
++			assert.EqualValues(t, 1, events)
++			require.NoError(t, KPMigrate(db))
++			require.NoError(t, KPMigrate(db))
++			require.NoError(t, db.First(&w, "user_id = ?", b.Id).Error)
++			assert.Equal(t, "2.877000000000", w.Balance)
++			var native User
++			require.NoError(t, db.First(&native, b.Id).Error)
++			assert.Equal(t, 0, native.Quota)
++			assert.Equal(t, 0, native.UsedQuota)
++			exerciseKPReconciliation(t, db, create)
++			if dialect == "sqlite" {
++				var version string
++				require.NoError(t, db.Raw("select sqlite_version()").Scan(&version).Error)
++				t.Log("SQLite", version)
++			} else {
++				var version string
++				require.NoError(t, db.Raw("select version()").Scan(&version).Error)
++				t.Log(dialect, version)
++			}
++		})
++	}
++}
++
++func TestKeyPortalMoneyBoundaries(t *testing.T) {
++	for _, value := range []string{"-1", "1e4", "NaN", " 1", "1.0000000000001", "100000000000000000000000000", "01"} {
++		_, err := KPAmount(value)
++		assert.Error(t, err, value)
++	}
++	amount, err := KPAmount("0.000000000001")
++	require.NoError(t, err)
++	text, err := kpFormat(amount)
++	require.NoError(t, err)
++	assert.Equal(t, "0.000000000001", text)
++	_, err = kpFormat(kpMaxMoney.Add(amount))
++	require.Error(t, err)
++}
+--- a/middleware/auth.go
++++ b/middleware/auth.go
+@@ -569,7 +569,12 @@
+ 			parts = strings.Split(key, "-")
+ 			key = parts[0]
+ 		}
+-		token, err := model.ValidateUserToken(key)
++		taskPath := "/v1/contents/generations/tasks"
++		taskSuffix := strings.TrimPrefix(c.Request.URL.Path, taskPath+"/")
++		prepaidQuery := c.Request.Method == http.MethodGet && strings.HasPrefix(c.Request.URL.Path, taskPath+"/") && taskSuffix != "" && !strings.Contains(taskSuffix, "/")
++		prepaidRoute := prepaidQuery || (c.Request.Method == http.MethodPost && c.Request.URL.Path == taskPath)
++		readPaidTask := prepaidQuery || (c.Request.Method == http.MethodGet && (c.FullPath() == "/v1/tasks/:key" || c.FullPath() == "/v1/videos/:task_id"))
++		token, err := model.ValidateUserTokenForRoute(key, readPaidTask, prepaidRoute)
+ 		if token != nil {
+ 			id := c.GetInt("id")
+ 			if id == 0 {
+@@ -618,6 +623,20 @@
+ 		}
+ 
+ 		userCache.WriteContext(c)
++
++		prepaid, prepaidErr := model.KPIsPrepaid(token.UserId)
++		if prepaidErr != nil {
++			abortWithOpenAiMessage(c, http.StatusInternalServerError, "Prepaid account lookup failed")
++			return
++		}
++		if prepaid {
++			// No path may fall through to a second native wallet for this account.
++			if !prepaidRoute {
++				abortWithOpenAiMessage(c, http.StatusForbidden, "Prepaid trial only supports the video task API")
++				return
++			}
++			c.Set("keyportal_prepaid", true)
++		}
+ 
+ 		userGroup := userCache.Group
+ 		tokenGroup := token.Group
+--- a/middleware/auth_test.go
++++ b/middleware/auth_test.go
+@@ -78,6 +78,50 @@
+ 		replacement = "y"
+ 	}
+ 	return token[:tamperAt] + replacement + token[tamperAt+1:]
++}
++
++func TestExhaustedKeyCanOnlyReadPaidTaskRoutes(t *testing.T) {
++	setupDashboardAuthMiddlewareTest(t)
++	t.Setenv("LOG_SQL_DSN", "")
++	require.NoError(t, model.InitLogDB())
++	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
++	user := createMiddlewarePATUser(t, "kp-query-customer", "unused")
++	token := model.Token{UserId: user.Id, Key: "kpquerycredential", Status: common.TokenStatusExhausted, ExpiredTime: -1, RemainQuota: 0}
++	require.NoError(t, model.DB.Create(&token).Error)
++	router := gin.New()
++	for _, path := range []string{"/v1/contents/generations/tasks/:id", "/v1/tasks/:key", "/v1/models"} {
++		router.GET(path, TokenAuth(), func(c *gin.Context) { c.Status(204) })
++	}
++	router.POST("/v1/contents/generations/tasks", TokenAuth(), func(c *gin.Context) { c.Status(204) })
++	for _, tc := range []struct {
++		method, path string
++		want         int
++	}{
++		{"GET", "/v1/contents/generations/tasks/paid-task", 204},
++		{"GET", "/v1/tasks/paid-task", 204},
++		{"GET", "/v1/models", 401},
++		{"POST", "/v1/contents/generations/tasks", 401},
++	} {
++		request := httptest.NewRequest(tc.method, tc.path, nil)
++		request.Header.Set("Authorization", "Bearer "+token.Key)
++		response := httptest.NewRecorder()
++		router.ServeHTTP(response, request)
++		assert.Equal(t, tc.want, response.Code, tc.path)
++	}
++	for _, status := range []int{common.TokenStatusDisabled, common.TokenStatusExpired} {
++		require.NoError(t, model.DB.Model(&token).Update("status", status).Error)
++		request := httptest.NewRequest("GET", "/v1/contents/generations/tasks/paid-task", nil)
++		request.Header.Set("Authorization", "Bearer "+token.Key)
++		response := httptest.NewRecorder()
++		router.ServeHTTP(response, request)
++		assert.Equal(t, 401, response.Code)
++	}
++	require.NoError(t, model.DB.Model(&token).Updates(map[string]any{"status": common.TokenStatusExhausted, "expired_time": time.Now().Unix() - 1}).Error)
++	request := httptest.NewRequest("GET", "/v1/contents/generations/tasks/paid-task", nil)
++	request.Header.Set("Authorization", "Bearer "+token.Key)
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, request)
++	assert.Equal(t, 401, response.Code)
+ }
+ 
+ func createMiddlewarePATUser(t *testing.T, username, token string) *model.User {
+--- /dev/null
++++ b/service/keyportal.go
+@@ -0,0 +1,185 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"regexp"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++)
++
++var kpUpstreamID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}$`)
++var kpHTTP = &http.Client{Timeout: 65 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect rejected") }}
++
++const kpTaskPath = "/v1/contents/generations/tasks"
++
++type KPVideoRequest struct {
++	Model   string `json:"model"`
++	Content []struct {
++		Type string `json:"type"`
++		Text string `json:"text"`
++	} `json:"content"`
++	Duration      *int   `json:"duration"`
++	Resolution    string `json:"resolution"`
++	Ratio         string `json:"ratio"`
++	GenerateAudio *bool  `json:"generate_audio"`
++	Seed          *int64 `json:"seed"`
++	Watermark     *bool  `json:"watermark,omitempty"`
++}
++
++func KPValidateVideo(raw []byte) (*KPVideoRequest, []byte, error) {
++	var fields map[string]any
++	if err := common.Unmarshal(raw, &fields); err != nil {
++		return nil, nil, errors.New("Invalid video request")
++	}
++	allowed := map[string]bool{"model": true, "content": true, "duration": true, "resolution": true, "ratio": true, "generate_audio": true, "seed": true, "watermark": true}
++	for key := range fields {
++		if !allowed[key] {
++			return nil, nil, errors.New("Unsupported video parameter")
++		}
++	}
++	var body KPVideoRequest
++	if err := common.Unmarshal(raw, &body); err != nil {
++		return nil, nil, errors.New("Invalid video parameter type")
++	}
++	found := false
++	for _, name := range model.KPModels {
++		if body.Model == name {
++			found = true
++		}
++	}
++	if !found || body.Duration == nil || *body.Duration != 5 || body.Resolution != "720p" || body.Ratio != "16:9" || body.GenerateAudio == nil || *body.GenerateAudio || body.Seed == nil || *body.Seed < 0 || *body.Seed > 2147483647 || len(body.Content) != 1 || body.Content[0].Type != "text" || len(body.Content[0].Text) == 0 || len(body.Content[0].Text) > 3000 {
++		return nil, nil, errors.New("Prepaid trial supports approved models, 5 seconds, 720p, 16:9, text only, no audio and an explicit seed")
++	}
++	content, ok := fields["content"].([]any)
++	if !ok || len(content) != 1 {
++		return nil, nil, errors.New("Invalid content")
++	}
++	item, ok := content[0].(map[string]any)
++	if !ok || len(item) != 2 {
++		return nil, nil, errors.New("Unsupported content field")
++	}
++	canonical, err := common.Marshal(body)
++	return &body, canonical, err
++}
++func kpProviderCall(method, path string, body []byte) (int, []byte, error) {
++	key := os.Getenv("KP_PREPAID_BRIDGE_KEY")
++	if len(key) < 20 {
++		return 0, nil, errors.New("Prepaid bridge is not configured")
++	}
++	// Local trial only. The bridge owns the user-authorized duration ceiling and
++	// the mother credential; neither client data nor config can select a host.
++	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, method, "http://127.0.0.1:5401"+path, bytes.NewReader(body))
++	if err != nil {
++		return 0, nil, err
++	}
++	req.Header.Set("Authorization", "Bearer "+key)
++	req.Header.Set("Content-Type", "application/json")
++	response, err := kpHTTP.Do(req)
++	if err != nil {
++		return 0, nil, errors.New("Bridge response not confirmed")
++	}
++	defer response.Body.Close()
++	data, err := io.ReadAll(io.LimitReader(response.Body, 4*1024*1024+1))
++	if err != nil || len(data) > 4*1024*1024 {
++		return response.StatusCode, nil, errors.New("Bridge response not confirmed")
++	}
++	return response.StatusCode, data, nil
++}
++func KPSubmit(task *model.KPTask, body []byte) {
++	status, data, err := kpProviderCall(http.MethodPost, kpTaskPath, body)
++	if err != nil {
++		_ = model.KPMarkUncertain(task.ID, "Submission outcome unknown; no automatic resubmission")
++		return
++	}
++	var response struct {
++		ID    string `json:"id"`
++		Error struct {
++			Code string `json:"code"`
++		} `json:"error"`
++	}
++	if common.Unmarshal(data, &response) != nil {
++		_ = model.KPMarkUncertain(task.ID, "Unrecognized submission response")
++		return
++	}
++	if status >= 200 && status < 300 && kpUpstreamID.MatchString(response.ID) {
++		if model.KPAccept(task.ID, response.ID) != nil {
++			_ = model.KPMarkUncertain(task.ID, "Accepted upstream task needs local reconciliation")
++		}
++		return
++	}
++	// Only the local guard's explicit BEFORE-forwarding rejections can release
++	// immediately. Provider 4xx/5xx and network errors keep funds reserved.
++	safe := map[string]bool{"PILOT_FIELDS_REJECTED": true, "PILOT_PARAMETERS_REJECTED": true, "PILOT_SEED_REQUIRED": true, "PILOT_WATERMARK_REJECTED": true, "PILOT_TEXT_ONLY": true, "PILOT_SUBMISSIONS_CLOSED": true, "PILOT_DUPLICATE_SUBMISSION": true, "PILOT_BUDGET_EXHAUSTED": true}
++	if status == 409 && safe[response.Error.Code] {
++		_ = model.KPFinish(task.ID, 0, "", "Local guard rejected before upstream: "+response.Error.Code, true)
++		return
++	}
++	_ = model.KPMarkUncertain(task.ID, "Provider rejection does not establish zero cost; reconcile before release")
++}
++func KPPoll(task model.KPTask) {
++	if task.Settled || task.Status == "needs_reconciliation" || !kpUpstreamID.MatchString(task.UpstreamID) {
++		return
++	}
++	status, data, err := kpProviderCall(http.MethodGet, kpTaskPath+"/"+url.PathEscape(task.UpstreamID), nil)
++	if err != nil || status != 200 {
++		return
++	} // Transient query failure never refunds.
++	var result struct {
++		ID       string `json:"id"`
++		Model    string `json:"model"`
++		Status   string `json:"status"`
++		Duration int    `json:"duration"`
++		Content  struct {
++			VideoURL string `json:"video_url"`
++		} `json:"content"`
++		Usage struct {
++			TotalTokens int64 `json:"total_tokens"`
++		} `json:"usage"`
++	}
++	if common.Unmarshal(data, &result) != nil {
++		return
++	}
++	if result.ID != task.UpstreamID {
++		_ = model.KPMarkUncertain(task.ID, "Provider task identity mismatch; reconcile before settlement")
++		return
++	}
++	switch result.Status {
++	case "succeeded":
++		output, parseErr := url.Parse(result.Content.VideoURL)
++		if result.Model != task.Model || result.Duration != 5 || parseErr != nil || output.Scheme != "https" || output.Host == "" {
++			_ = model.KPMarkUncertain(task.ID, "Completed task has unverified output or usage attributes")
++			return
++		}
++		_ = model.KPFinish(task.ID, result.Usage.TotalTokens, result.Content.VideoURL, "Provider success with final total_tokens", false)
++	case "failed", "expired":
++		_ = model.KPMarkUncertain(task.ID, "Provider terminal failure; zero-cost evidence required before release")
++	case "running", "queued":
++		_ = model.DB.Model(&model.KPTask{}).Where("id = ? AND settled = ? AND status <> ?", task.ID, false, "needs_reconciliation").Updates(map[string]any{"status": result.Status, "updated_at": time.Now().Unix()}).Error
++	}
++}
++func RunKPTaskPolling() {
++	ticker := time.NewTicker(5 * time.Second)
++	defer ticker.Stop()
++	for range ticker.C {
++		if !model.KPReady.Load() {
++			continue
++		}
++		var tasks []model.KPTask
++		if model.DB.Where("settled = ? AND upstream_id <> ? AND status <> ?", false, "", "needs_reconciliation").Order("created_at").Limit(100).Find(&tasks).Error != nil {
++			continue
++		}
++		for _, task := range tasks {
++			KPPoll(task)
++		}
++	}
++}
+--- /dev/null
++++ b/controller/keyportal.go
+@@ -0,0 +1,249 @@
++package controller
++
++import (
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/gin-gonic/gin"
++	"github.com/shopspring/decimal"
++	"gorm.io/gorm"
++)
++
++func kpError(c *gin.Context, status int, err error) {
++	c.AbortWithStatusJSON(status, gin.H{"success": false, "message": err.Error(), "error": gin.H{"code": "keyportal_rejected", "message": err.Error()}})
++}
++
++// KPRelay is only inserted after the existing API-key authentication chain.
++// Native accounts continue through the original plugin handler unchanged.
++func KPRelay(c *gin.Context) {
++	if !c.GetBool("keyportal_prepaid") {
++		c.Next()
++		return
++	}
++	c.Abort()
++	userID, tokenID := c.GetInt("id"), c.GetInt("token_id")
++	if c.Request.Method == http.MethodGet {
++		id := strings.TrimPrefix(c.Request.URL.Path, "/v1/contents/generations/tasks/")
++		var task model.KPTask
++		if err := model.DB.First(&task, "id = ? AND user_id = ?", id, userID).Error; err != nil {
++			kpError(c, 404, errors.New("Task not found"))
++			return
++		}
++		result := gin.H{"id": task.ID, "model": task.Model, "status": task.Status, "created_at": task.CreatedAt, "duration": 5, "resolution": "720p", "ratio": "16:9", "generate_audio": false, "billing": gin.H{"status": task.Status, "reserved_cny": task.Hold, "charge_cny": task.Charge, "price_version": task.PriceID}}
++		if task.Status == "succeeded" {
++			result["content"] = gin.H{"video_url": task.OutputURL}
++			result["usage"] = gin.H{"total_tokens": task.Tokens, "completion_tokens": task.Tokens}
++		}
++		if task.Status == "needs_reconciliation" {
++			result["message"] = "Task needs reconciliation; do not resubmit with a new Idempotency-Key"
++		}
++		c.JSON(200, result)
++		return
++	}
++	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 8193))
++	if err != nil || len(raw) > 8192 {
++		kpError(c, 400, errors.New("Video request exceeds size limit"))
++		return
++	}
++	request, body, err := service.KPValidateVideo(raw)
++	if err != nil {
++		kpError(c, 400, err)
++		return
++	}
++	digest := fmt.Sprintf("%x", sha256.Sum256(body))
++	task, created, err := model.KPReserve(userID, tokenID, request.Model, c.GetHeader("Idempotency-Key"), digest)
++	if err != nil {
++		kpError(c, 409, err)
++		return
++	}
++	if created {
++		service.KPSubmit(task, body)
++	}
++	// Return the durable local identifier even if upstream acceptance is unknown.
++	c.JSON(200, gin.H{"id": task.ID})
++}
++
++func KPGetSelf(c *gin.Context) { kpAccountView(c, c.GetInt("id")) }
++func KPGetAccount(c *gin.Context) {
++	id, err := strconv.Atoi(c.Param("id"))
++	if err != nil || id <= 0 {
++		kpError(c, 400, errors.New("Invalid customer ID"))
++		return
++	}
++	kpAccountView(c, id)
++}
++func kpAccountView(c *gin.Context, userID int) {
++	var wallet model.KPWallet
++	err := model.DB.First(&wallet, "user_id = ?", userID).Error
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		c.JSON(200, gin.H{"success": true, "data": gin.H{"enabled": false}})
++		return
++	}
++	if err != nil {
++		kpError(c, 500, errors.New("Unable to read prepaid account"))
++		return
++	}
++	prices := []model.KPPrice{}
++	if err = model.DB.Order("id desc").Find(&prices).Error; err != nil {
++		kpError(c, 500, errors.New("Unable to read prices"))
++		return
++	}
++	current := []gin.H{}
++	seen := map[string]bool{}
++	for _, p := range prices {
++		if !seen[p.Model] {
++			current = append(current, gin.H{"id": p.ID, "model": p.Model, "sale_per_million": p.SalePerMillion, "reserve_tokens": p.ReserveTokens, "created_at": p.CreatedAt})
++			seen[p.Model] = true
++		}
++	}
++	entries := []model.KPEntry{}
++	query := model.DB.Where("user_id = ?", userID)
++	month := c.Query("month")
++	if month != "" {
++		local := time.FixedZone("Asia/Shanghai", 8*60*60)
++		start, parseErr := time.ParseInLocation("2006-01", month, local)
++		if parseErr != nil || start.Format("2006-01") != month {
++			kpError(c, 400, errors.New("Month must be YYYY-MM"))
++			return
++		}
++		query = query.Where("created_at >= ? AND created_at < ?", start.Unix(), start.AddDate(0, 1, 0).Unix())
++	}
++	// Bound the interactive list; monthly totals are computed over all entries.
++	var all []model.KPEntry
++	if err = query.Order("id desc").Find(&all).Error; err != nil {
++		kpError(c, 500, errors.New("Unable to read ledger"))
++		return
++	}
++	credit, spent := decimal.Zero, decimal.Zero
++	for i, e := range all {
++		if i < 200 {
++			entries = append(entries, e)
++		}
++		d, parseErr := decimal.NewFromString(e.Amount)
++		if parseErr != nil {
++			kpError(c, 500, errors.New("Invalid ledger data"))
++			return
++		}
++		if e.Kind == "test_credit" {
++			credit = credit.Add(d)
++		}
++		if e.Kind == "settle" || e.Kind == "reconcile" {
++			spent = spent.Sub(d)
++		}
++	}
++	tasks := []model.KPTask{}
++	if err = model.DB.Where("user_id = ?", userID).Order("created_at desc").Limit(100).Find(&tasks).Error; err != nil {
++		kpError(c, 500, errors.New("Unable to read tasks"))
++		return
++	}
++	for i := range tasks {
++		tasks[i].Cost = ""
++		tasks[i].CostPerMillion = ""
++	}
++	limits := []model.KPKeyLimit{}
++	if err = model.DB.Where("user_id = ?", userID).Find(&limits).Error; err != nil {
++		kpError(c, 500, errors.New("Unable to read Key limits"))
++		return
++	}
++	c.JSON(200, gin.H{"success": true, "data": gin.H{"enabled": true, "wallet": wallet, "available": model.KPAvailable(wallet), "prices": current, "entries": entries, "entry_count": len(all), "tasks": tasks, "key_limits": limits, "month": month, "period_credit": credit.StringFixed(12), "period_spent": spent.StringFixed(12)}})
++}
++func KPAdminAccounts(c *gin.Context) {
++	var rows []struct {
++		UserID      int    `json:"user_id"`
++		Username    string `json:"username"`
++		DisplayName string `json:"display_name"`
++		Balance     string `json:"balance"`
++		Held        string `json:"held"`
++		Frozen      bool   `json:"frozen"`
++	}
++	err := model.DB.Table("kp_wallets").Select("kp_wallets.user_id, users.username, users.display_name, kp_wallets.balance, kp_wallets.held, kp_wallets.frozen").Joins("JOIN users ON users.id = kp_wallets.user_id").Order("kp_wallets.user_id").Scan(&rows).Error
++	if err != nil {
++		kpError(c, 500, errors.New("Unable to read prepaid customers"))
++		return
++	}
++	c.JSON(200, gin.H{"success": true, "data": rows})
++}
++func KPAdminEnable(c *gin.Context) {
++	var body struct {
++		UserID int `json:"user_id"`
++	}
++	if c.ShouldBindJSON(&body) != nil || body.UserID <= 0 {
++		kpError(c, 400, errors.New("Invalid customer ID"))
++		return
++	}
++	if err := model.KPEnable(body.UserID); err != nil {
++		kpError(c, 409, err)
++		return
++	}
++	c.JSON(200, gin.H{"success": true})
++}
++func KPAdminCredit(c *gin.Context) {
++	var body struct {
++		UserID    int    `json:"user_id"`
++		Amount    string `json:"amount"`
++		Reference string `json:"reference"`
++	}
++	if c.ShouldBindJSON(&body) != nil {
++		kpError(c, 400, errors.New("Invalid credit request"))
++		return
++	}
++	if err := model.KPCredit(body.UserID, c.GetInt("id"), body.Amount, body.Reference); err != nil {
++		kpError(c, 409, err)
++		return
++	}
++	c.JSON(200, gin.H{"success": true})
++}
++func KPAdminFreeze(c *gin.Context) {
++	var body struct {
++		UserID int   `json:"user_id"`
++		Frozen *bool `json:"frozen"`
++	}
++	if c.ShouldBindJSON(&body) != nil || body.Frozen == nil {
++		kpError(c, 400, errors.New("Invalid freeze request"))
++		return
++	}
++	if err := model.KPFreeze(body.UserID, c.GetInt("id"), *body.Frozen); err != nil {
++		kpError(c, 409, err)
++		return
++	}
++	c.JSON(200, gin.H{"success": true})
++}
++func KPUpdateKeyLimit(c *gin.Context) {
++	var body struct {
++		TokenID int    `json:"token_id"`
++		Limit   string `json:"limit"`
++	}
++	if c.ShouldBindJSON(&body) != nil {
++		kpError(c, 400, errors.New("Invalid Key limit"))
++		return
++	}
++	if err := model.KPSetKeyLimit(c.GetInt("id"), body.TokenID, body.Limit); err != nil {
++		kpError(c, 409, err)
++		return
++	}
++	c.JSON(200, gin.H{"success": true})
++}
++func KPAdminPrice(c *gin.Context) {
++	var p model.KPPrice
++	if c.ShouldBindJSON(&p) != nil {
++		kpError(c, 400, errors.New("Invalid price"))
++		return
++	}
++	p.ActorID = c.GetInt("id")
++	if err := model.KPAddPrice(&p); err != nil {
++		kpError(c, 400, err)
++		return
++	}
++	c.JSON(200, gin.H{"success": true, "data": p})
++}
++func KPAdminRelease(c *gin.Context) {
++	kpError(c, http.StatusGone, errors.New("Use reconciliation preview and confirmation for manual releases"))
++}
+--- a/router/main.go
++++ b/router/main.go
+@@ -14,6 +14,7 @@
+ 
+ func SetRouter(router *gin.Engine, assets WebAssets) {
+ 	SetApiRouter(router)
++	SetKeyPortalRouter(router)
+ 	SetDashboardRouter(router)
+ 	SetRelayRouter(router)
+ 	SetTaskPluginProtocolRouter(router)
+--- a/router/plugin-router.go
++++ b/router/plugin-router.go
+@@ -149,6 +149,7 @@
+ 		pinRoute,
+ 		middleware.NativeRouteCredential(keys...),
+ 		middleware.TokenAuth(),
++		controller.KPRelay,
+ 		middleware.SystemPerformanceCheck(),
+ 		middleware.ModelRequestRateLimit(),
+ 		middleware.PrepareTaskPluginRoute(),
+--- /dev/null
++++ b/router/keyportal-router.go
+@@ -0,0 +1,51 @@
++package router
++
++import (
++	"github.com/QuantumNous/new-api/controller"
++	"github.com/QuantumNous/new-api/middleware"
++	"github.com/gin-gonic/gin"
++	"net/http"
++	"net/url"
++	"strings"
++)
++
++// Existing dashboard authentication carries the identity. Mutations also need
++// JSON plus a non-simple custom header, and reject an explicit foreign Origin.
++func kpMutationGuard(c *gin.Context) {
++	if c.Request.Method == http.MethodGet {
++		c.Next()
++		return
++	}
++	if c.GetHeader("X-KeyPortal-Request") != "1" || !strings.HasPrefix(c.GetHeader("Content-Type"), "application/json") {
++		c.AbortWithStatusJSON(403, gin.H{"success": false, "message": "Invalid dashboard request"})
++		return
++	}
++	if origin := c.GetHeader("Origin"); origin != "" {
++		parsed, err := url.Parse(origin)
++		scheme := "http"
++		if c.Request.TLS != nil {
++			scheme = "https"
++		}
++		if err != nil || parsed.Host != c.Request.Host || parsed.Scheme != scheme || parsed.User != nil || parsed.Path != "" {
++			c.AbortWithStatusJSON(403, gin.H{"success": false, "message": "Request origin is not allowed"})
++			return
++		}
++	}
++	c.Next()
++}
++func SetKeyPortalRouter(router *gin.Engine) {
++	group := router.Group("/api/keyportal", middleware.DisableCache(), middleware.UserAuth(), kpMutationGuard)
++	group.GET("/self", controller.KPGetSelf)
++	group.PUT("/keys/limit", controller.KPUpdateKeyLimit)
++	admin := group.Group("/admin", middleware.AdminAuth())
++	admin.GET("/accounts", controller.KPAdminAccounts)
++	admin.GET("/accounts/:id", controller.KPGetAccount)
++	admin.POST("/enable", controller.KPAdminEnable)
++	admin.POST("/credit", controller.KPAdminCredit)
++	admin.POST("/freeze", controller.KPAdminFreeze)
++	admin.POST("/prices", controller.KPAdminPrice)
++	admin.POST("/release", controller.KPAdminRelease)
++	admin.GET("/reconciliation/tasks/:id", controller.KPAdminReconcileTask)
++	admin.POST("/reconciliation/preview", controller.KPAdminReconcilePreview)
++	admin.POST("/reconciliation/apply", controller.KPAdminReconcileApply)
++}
+--- /dev/null
++++ b/router/keyportal_test.go
+@@ -0,0 +1,39 @@
++package router
++
++import (
++	"net/http/httptest"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++)
++
++func TestKeyPortalMutationGuard(t *testing.T) {
++	cases := []struct {
++		name, method, origin, contentType, header string
++		want                                      int
++	}{
++		{"same origin JSON", "POST", "http://localhost:5400", "application/json", "1", 204},
++		{"authenticated CLI without origin", "POST", "", "application/json", "1", 204},
++		{"cross origin", "POST", "https://attacker.invalid", "application/json", "1", 403},
++		{"wrong scheme", "POST", "https://localhost:5400", "application/json", "1", 403},
++		{"origin userinfo", "POST", "http://user@localhost:5400", "application/json", "1", 403},
++		{"missing custom header", "POST", "http://localhost:5400", "application/json", "", 403},
++		{"simple form request", "POST", "http://localhost:5400", "application/x-www-form-urlencoded", "1", 403},
++		{"read is exempt", "GET", "", "", "", 204},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			router := gin.New()
++			router.Any("/check", kpMutationGuard, func(c *gin.Context) { c.Status(204) })
++			req := httptest.NewRequest(tc.method, "http://localhost:5400/check", nil)
++			req.Header.Set("Origin", tc.origin)
++			req.Header.Set("Content-Type", tc.contentType)
++			req.Header.Set("X-KeyPortal-Request", tc.header)
++			out := httptest.NewRecorder()
++			router.ServeHTTP(out, req)
++			if out.Code != tc.want {
++				t.Fatalf("status %d, want %d", out.Code, tc.want)
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/service/keyportal_test.go
+@@ -0,0 +1,29 @@
++package service
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestKeyPortalVideoBoundaries(t *testing.T) {
++	valid := `{"model":"cdance2.0-mini-0807","content":[{"type":"text","text":"A red cup on a wooden table."}],"duration":5,"resolution":"720p","ratio":"16:9","generate_audio":false,"seed":123,"watermark":false}`
++	if _, canonical, err := KPValidateVideo([]byte(valid)); err != nil || !strings.Contains(string(canonical), `"generate_audio":false`) {
++		t.Fatal("valid explicit-false profile rejected", err)
++	}
++	for name, raw := range map[string]string{
++		"oversized duration":   strings.Replace(valid, `"duration":5`, `"duration":18446744073686646784`, 1),
++		"automatic duration":   strings.Replace(valid, `"duration":5`, `"duration":-1`, 1),
++		"audio":                strings.Replace(valid, `"generate_audio":false`, `"generate_audio":true`, 1),
++		"missing audio":        strings.Replace(valid, `"generate_audio":false,`, ``, 1),
++		"reference content":    strings.Replace(valid, `"text":"A red cup on a wooden table."`, `"text":"cup","video_url":"https://example.invalid/video"`, 1),
++		"passthrough metadata": strings.Replace(valid, `"watermark":false`, `"watermark":false,"metadata":{"duration":100}`, 1),
++		"unknown model":        strings.Replace(valid, `cdance2.0-mini-0807`, `unknown`, 1),
++		"out of range seed":    strings.Replace(valid, `"seed":123`, `"seed":2147483648`, 1),
++	} {
++		t.Run(name, func(t *testing.T) {
++			if _, _, err := KPValidateVideo([]byte(raw)); err == nil {
++				t.Fatal("unsafe profile accepted")
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/model/keyportal_reconciliation.go
+@@ -0,0 +1,323 @@
++package model
++
++import (
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"regexp"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/shopspring/decimal"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++)
++
++var kpProviderIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}$`)
++
++// A provider result can belong to only one prepaid task, including when an
++// administrator recovers an accepted submission whose local response was lost.
++type KPUpstreamBinding struct {
++	UpstreamID string `gorm:"primaryKey;type:varchar(200)"`
++	TaskID     string `gorm:"type:varchar(64);uniqueIndex;not null"`
++}
++
++type KPReconciliation struct {
++	ID           int64  `json:"id" gorm:"primaryKey"`
++	EventID      string `json:"-" gorm:"type:varchar(80);uniqueIndex;not null"`
++	Fingerprint  string `json:"-" gorm:"type:varchar(64);not null"`
++	Reference    string `json:"reference" gorm:"type:varchar(120);not null"`
++	TaskID       string `json:"task_id" gorm:"type:varchar(64);index;not null"`
++	UserID       int    `json:"user_id" gorm:"index;not null"`
++	ActorID      int    `json:"actor_id"`
++	Operation    string `json:"operation" gorm:"type:varchar(16)"`
++	UpstreamID   string `json:"upstream_id" gorm:"type:varchar(200)"`
++	Evidence     string `json:"evidence" gorm:"type:text"`
++	BeforeStatus string `json:"before_status" gorm:"type:varchar(32)"`
++	AfterStatus  string `json:"after_status" gorm:"type:varchar(32)"`
++	BeforeCharge string `json:"before_charge" gorm:"type:varchar(40)"`
++	AfterCharge  string `json:"after_charge" gorm:"type:varchar(40)"`
++	BeforeCost   string `json:"before_cost" gorm:"type:varchar(40)"`
++	AfterCost    string `json:"after_cost" gorm:"type:varchar(40)"`
++	Tokens       int64  `json:"total_tokens"`
++	BalanceDelta string `json:"balance_delta" gorm:"type:varchar(40)"`
++	HeldDelta    string `json:"held_delta" gorm:"type:varchar(40)"`
++	BalanceAfter string `json:"balance_after" gorm:"type:varchar(40)"`
++	HeldAfter    string `json:"held_after" gorm:"type:varchar(40)"`
++	CreatedAt    int64  `json:"created_at"`
++}
++
++type KPReconcileCommand struct {
++	TaskID        string `json:"task_id"`
++	Operation     string `json:"operation"`
++	UpstreamID    string `json:"upstream_id"`
++	Outcome       string `json:"outcome"`
++	Tokens        int64  `json:"total_tokens"`
++	Charge        string `json:"charge_cny"`
++	Cost          string `json:"cost_cny"`
++	Reference     string `json:"reference"`
++	Evidence      string `json:"evidence"`
++	ExpectedState string `json:"expected_state"`
++}
++
++type KPReconcilePreview struct {
++	TaskID        string `json:"task_id"`
++	UserID        int    `json:"user_id"`
++	Username      string `json:"username"`
++	Model         string `json:"model"`
++	TokenID       int    `json:"token_id"`
++	State         string `json:"expected_state"`
++	BeforeStatus  string `json:"before_status"`
++	AfterStatus   string `json:"after_status"`
++	BeforeCharge  string `json:"before_charge"`
++	AfterCharge   string `json:"after_charge"`
++	BeforeCost    string `json:"before_cost"`
++	AfterCost     string `json:"after_cost"`
++	BalanceBefore string `json:"balance_before"`
++	BalanceAfter  string `json:"balance_after"`
++	HeldBefore    string `json:"held_before"`
++	HeldAfter     string `json:"held_after"`
++	BalanceDelta  string `json:"balance_delta"`
++	HeldDelta     string `json:"held_delta"`
++	UpstreamID    string `json:"upstream_id"`
++	Frozen        bool   `json:"frozen"`
++	TestOnly      bool   `json:"test_only"`
++	task          KPTask
++	wallet        *KPWallet
++	key           KPKeyLimit
++}
++
++func kpBindUpstream(tx *gorm.DB, taskID, upstreamID string) error {
++	if !kpProviderIDPattern.MatchString(upstreamID) {
++		return errors.New("Invalid provider task ID")
++	}
++	binding := KPUpstreamBinding{UpstreamID: upstreamID, TaskID: taskID}
++	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&binding).Error; err != nil {
++		return err
++	}
++	var stored KPUpstreamBinding
++	if err := tx.First(&stored, "upstream_id = ?", upstreamID).Error; err != nil {
++		return err
++	}
++	if stored.TaskID != taskID {
++		return errors.New("Provider task is already linked to another local task")
++	}
++	return nil
++}
++
++func kpNormalizeReconcile(cmd *KPReconcileCommand) error {
++	if !slices.Contains([]string{"hold", "bind", "settle", "adjust"}, cmd.Operation) || !strings.HasPrefix(cmd.TaskID, "kpt_") || len(cmd.TaskID) > 64 || !kpReferencePattern.MatchString(cmd.Reference) || len(strings.TrimSpace(cmd.Evidence)) < 16 || len(cmd.Evidence) > 1000 {
++		return errors.New("Task, operation, stable reference and verified evidence are required")
++	}
++	if cmd.UpstreamID != "" && !kpProviderIDPattern.MatchString(cmd.UpstreamID) {
++		return errors.New("Invalid provider task ID")
++	}
++	if cmd.Operation == "hold" || cmd.Operation == "bind" {
++		// Nonfinancial operations never accept hidden settlement fields.
++		if cmd.Charge != "" || cmd.Cost != "" || cmd.Tokens != 0 || cmd.Outcome != "" {
++			return errors.New("Binding and hold operations cannot change financial fields")
++		}
++		return nil
++	}
++	charge, err := KPAmount(cmd.Charge)
++	if err != nil {
++		return err
++	}
++	cost, err := KPAmount(cmd.Cost)
++	if err != nil {
++		return err
++	}
++	if cmd.Tokens < 0 || cmd.Tokens > 1000000 || !slices.Contains([]string{"succeeded", "failed"}, cmd.Outcome) {
++		return errors.New("Invalid verified usage or outcome")
++	}
++	cmd.Charge, cmd.Cost = charge.StringFixed(12), cost.StringFixed(12)
++	return nil
++}
++
++func kpPlanReconciliation(tx *gorm.DB, cmd KPReconcileCommand) (*KPReconcilePreview, error) {
++	var task KPTask
++	if err := tx.First(&task, "id = ?", cmd.TaskID).Error; err != nil {
++		return nil, errors.New("Task not found")
++	}
++	w, err := kpLockWallet(tx, task.UserID)
++	if err != nil {
++		return nil, err
++	}
++	if err = lockForUpdate(tx).First(&task, "id = ?", cmd.TaskID).Error; err != nil {
++		return nil, err
++	}
++	var key KPKeyLimit
++	if err = tx.First(&key, "token_id = ? AND user_id = ?", task.TokenID, task.UserID).Error; err != nil {
++		return nil, err
++	}
++	var user User
++	if err = tx.First(&user, task.UserID).Error; err != nil {
++		return nil, err
++	}
++	upstreamID := task.UpstreamID
++	if cmd.UpstreamID != "" {
++		if upstreamID != "" && upstreamID != cmd.UpstreamID {
++			return nil, errors.New("An existing provider task link cannot be replaced")
++		}
++		upstreamID = cmd.UpstreamID
++		var binding KPUpstreamBinding
++		err = tx.First(&binding, "upstream_id = ?", upstreamID).Error
++		if err == nil && binding.TaskID != task.ID {
++			return nil, errors.New("Provider task is already linked to another local task")
++		}
++		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
++			return nil, err
++		}
++	}
++	// Hash only material state; polling timestamps alone must not invalidate a
++	// review. Wallet revisions also change when another Key or credit is updated.
++	intent := cmd
++	intent.ExpectedState = ""
++	stateBytes, err := common.Marshal([]any{intent, task.ID, task.UserID, task.TokenID, task.Status, task.Settled, task.UpstreamID, task.Tokens, task.Charge, task.Cost, task.Hold, task.PriceID, task.OutputURL, w.Revision, key.Limit, key.Spent, key.Held})
++	if err != nil {
++		return nil, err
++	}
++	p := &KPReconcilePreview{TaskID: task.ID, UserID: task.UserID, Username: user.Username, Model: task.Model, TokenID: task.TokenID, State: fmt.Sprintf("%x", sha256.Sum256(stateBytes)), BeforeStatus: task.Status, AfterStatus: task.Status, BeforeCharge: task.Charge, AfterCharge: task.Charge, BeforeCost: task.Cost, AfterCost: task.Cost, BalanceBefore: w.Balance, BalanceAfter: w.Balance, HeldBefore: w.Held, HeldAfter: w.Held, BalanceDelta: "0.000000000000", HeldDelta: "0.000000000000", UpstreamID: upstreamID, Frozen: w.Frozen, TestOnly: w.TestOnly, task: task, wallet: w, key: key}
++	staleSubmission := task.Status == "submitting" && task.CreatedAt <= time.Now().Unix()-120
++	if cmd.Operation == "hold" {
++		if task.Settled || (!staleSubmission && !slices.Contains([]string{"queued", "running", "needs_reconciliation"}, task.Status)) {
++			return nil, errors.New("Task cannot enter reconciliation while submission is in flight")
++		}
++		p.AfterStatus = "needs_reconciliation"
++		return p, nil
++	}
++	if cmd.Operation == "adjust" {
++		if !task.Settled {
++			return nil, errors.New("Only settled tasks can be adjusted")
++		}
++	} else if task.Settled || (task.Status != "needs_reconciliation" && !staleSubmission) {
++		return nil, errors.New("Task must be awaiting reconciliation")
++	}
++	if cmd.Operation == "bind" {
++		if upstreamID == "" {
++			return nil, errors.New("Provider task ID is required")
++		}
++		p.AfterStatus = "queued"
++		return p, nil
++	}
++	charge, cost := kpDecimal(cmd.Charge), kpDecimal(cmd.Cost)
++	if w.TestOnly && !charge.Equal(cost) {
++		return nil, errors.New("Internal trial reconciliation must remain at cost")
++	}
++	if charge.IsPositive() && upstreamID == "" {
++		return nil, errors.New("Paid reconciliation requires a verified provider task ID")
++	}
++	if cmd.Outcome == "succeeded" && (task.OutputURL == "" || cmd.Tokens == 0) {
++		return nil, errors.New("A successful video requires an existing verified result and usage")
++	}
++	delta := charge.Sub(kpDecimal(task.Charge))
++	release := decimal.Zero
++	if !task.Settled {
++		release = kpDecimal(task.Hold)
++	}
++	w.Balance, err = kpFormat(kpDecimal(w.Balance).Sub(delta))
++	if err != nil {
++		return nil, errors.New("Insufficient balance for the verified adjustment")
++	}
++	w.Spent, err = kpFormat(kpDecimal(w.Spent).Add(delta))
++	if err != nil {
++		return nil, err
++	}
++	w.Held, err = kpFormat(kpDecimal(w.Held).Sub(release))
++	if err != nil {
++		return nil, err
++	}
++	key.Spent, err = kpFormat(kpDecimal(key.Spent).Add(delta))
++	if err != nil {
++		return nil, err
++	}
++	key.Held, err = kpFormat(kpDecimal(key.Held).Sub(release))
++	if err != nil {
++		return nil, err
++	}
++	if kpDecimal(w.Balance).LessThan(kpDecimal(w.Held)) || (delta.IsPositive() && kpDecimal(key.Spent).Add(kpDecimal(key.Held)).GreaterThan(kpDecimal(key.Limit))) {
++		return nil, errors.New("Verified charge exceeds available account funds or Key limit; keep the hold and resolve funding first")
++	}
++	p.AfterStatus, p.AfterCharge, p.AfterCost = cmd.Outcome, cmd.Charge, cmd.Cost
++	p.BalanceAfter, p.HeldAfter = w.Balance, w.Held
++	p.BalanceDelta, p.HeldDelta = delta.Neg().StringFixed(12), release.Neg().StringFixed(12)
++	p.key = key
++	return p, nil
++}
++
++func KPPreviewReconciliation(cmd KPReconcileCommand) (*KPReconcilePreview, error) {
++	if err := kpNormalizeReconcile(&cmd); err != nil {
++		return nil, err
++	}
++	var result *KPReconcilePreview
++	err := DB.Transaction(func(tx *gorm.DB) error { var err error; result, err = kpPlanReconciliation(tx, cmd); return err })
++	return result, err
++}
++
++func KPApplyReconciliation(cmd KPReconcileCommand, actor int) (*KPReconciliation, error) {
++	if actor <= 0 {
++		return nil, errors.New("An authenticated administrator is required")
++	}
++	if err := kpNormalizeReconcile(&cmd); err != nil {
++		return nil, err
++	}
++	if len(cmd.ExpectedState) != 64 {
++		return nil, errors.New("Preview the exact reconciliation before confirming it")
++	}
++	fingerprintInput := cmd
++	fingerprintInput.ExpectedState = ""
++	encoded, err := common.Marshal(fingerprintInput)
++	if err != nil {
++		return nil, err
++	}
++	fingerprint := fmt.Sprintf("%x", sha256.Sum256(encoded))
++	event := fmt.Sprintf("reconcile:%x", sha256.Sum256([]byte(cmd.Reference)))
++	var result KPReconciliation
++	err = DB.Transaction(func(tx *gorm.DB) error {
++		if err := tx.First(&result, "event_id = ?", event).Error; err == nil {
++			if result.Fingerprint != fingerprint {
++				return errors.New("Reconciliation reference was used for another operation")
++			}
++			return nil
++		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
++			return err
++		}
++		p, err := kpPlanReconciliation(tx, cmd)
++		if err != nil {
++			return err
++		}
++		if p.State != cmd.ExpectedState {
++			return errors.New("Account, task or instruction changed after preview; review it again")
++		}
++		if p.UpstreamID != "" {
++			if err = kpBindUpstream(tx, p.TaskID, p.UpstreamID); err != nil {
++				return err
++			}
++		}
++		if err = kpSaveWallet(tx, p.wallet); err != nil {
++			return err
++		}
++		task := p.task
++		task.UpstreamID, task.Status, task.UpdatedAt = p.UpstreamID, p.AfterStatus, time.Now().Unix()
++		task.Reason = "Administrator reconciliation recorded"
++		kind := "reconcile_status"
++		if cmd.Operation == "settle" || cmd.Operation == "adjust" {
++			kind = "reconcile"
++			task.Charge, task.Cost, task.Tokens, task.Settled = p.AfterCharge, p.AfterCost, cmd.Tokens, true
++			if err = tx.Save(&p.key).Error; err != nil {
++				return err
++			}
++		}
++		if err = tx.Save(&task).Error; err != nil {
++			return err
++		}
++		if err = kpEntry(tx, p.wallet, kind, event, p.BalanceDelta, p.HeldDelta, p.TaskID, cmd.Reference, actor); err != nil {
++			return err
++		}
++		result = KPReconciliation{EventID: event, Fingerprint: fingerprint, Reference: cmd.Reference, TaskID: p.TaskID, UserID: p.UserID, ActorID: actor, Operation: cmd.Operation, UpstreamID: p.UpstreamID, Evidence: cmd.Evidence, BeforeStatus: p.BeforeStatus, AfterStatus: p.AfterStatus, BeforeCharge: p.BeforeCharge, AfterCharge: p.AfterCharge, BeforeCost: p.BeforeCost, AfterCost: p.AfterCost, Tokens: task.Tokens, BalanceDelta: p.BalanceDelta, HeldDelta: p.HeldDelta, BalanceAfter: p.BalanceAfter, HeldAfter: p.HeldAfter, CreatedAt: time.Now().Unix()}
++		return tx.Create(&result).Error
++	})
++	return &result, err
++}
+--- /dev/null
++++ b/controller/keyportal_reconciliation.go
+@@ -0,0 +1,54 @@
++package controller
++
++import (
++	"errors"
++	"net/http"
++
++	"github.com/QuantumNous/new-api/model"
++	"github.com/gin-gonic/gin"
++)
++
++func KPAdminReconcileTask(c *gin.Context) {
++	var task model.KPTask
++	if len(c.Param("id")) > 64 || model.DB.First(&task, "id = ?", c.Param("id")).Error != nil {
++		kpError(c, 404, errors.New("Task not found"))
++		return
++	}
++	var user model.User
++	var history []model.KPReconciliation
++	if model.DB.First(&user, task.UserID).Error != nil || model.DB.Where("task_id = ?", task.ID).Order("id desc").Limit(100).Find(&history).Error != nil {
++		kpError(c, 500, errors.New("Unable to read reconciliation history"))
++		return
++	}
++	c.JSON(200, gin.H{"success": true, "data": gin.H{"task": task, "upstream_id": task.UpstreamID, "customer": gin.H{"id": user.Id, "username": user.Username, "display_name": user.DisplayName}, "history": history}})
++}
++
++func KPAdminReconcilePreview(c *gin.Context) {
++	var cmd model.KPReconcileCommand
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8192)
++	if c.ShouldBindJSON(&cmd) != nil {
++		kpError(c, 400, errors.New("Invalid reconciliation request"))
++		return
++	}
++	preview, err := model.KPPreviewReconciliation(cmd)
++	if err != nil {
++		kpError(c, 409, err)
++		return
++	}
++	c.JSON(200, gin.H{"success": true, "data": preview})
++}
++
++func KPAdminReconcileApply(c *gin.Context) {
++	var cmd model.KPReconcileCommand
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8192)
++	if c.ShouldBindJSON(&cmd) != nil {
++		kpError(c, 400, errors.New("Invalid reconciliation request"))
++		return
++	}
++	result, err := model.KPApplyReconciliation(cmd, c.GetInt("id"))
++	if err != nil {
++		kpError(c, 409, err)
++		return
++	}
++	c.JSON(200, gin.H{"success": true, "data": result})
++}
+--- /dev/null
++++ b/model/keyportal_reconciliation_test.go
+@@ -0,0 +1,173 @@
++package model
++
++import (
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/gorm"
++)
++
++func exerciseKPReconciliation(t *testing.T, db *gorm.DB, create func(string) (User, Token)) {
++	t.Helper()
++	u, key := create("reconciliation")
++	require.NoError(t, KPCredit(u.Id, 1, "100.000000000001", "reconcile-funding"))
++	require.NoError(t, KPSetKeyLimit(u.Id, key.Id, "100"))
++	reserve := func(ref string) *KPTask {
++		task, _, err := KPReserve(u.Id, key.Id, KPModels[0], ref, ref)
++		require.NoError(t, err)
++		return task
++	}
++	command := func(task *KPTask, op, ref string) KPReconcileCommand {
++		return KPReconcileCommand{TaskID: task.ID, Operation: op, Reference: ref, Evidence: "Verified synthetic provider record, no external spending"}
++	}
++	preview := func(cmd KPReconcileCommand) KPReconcileCommand {
++		p, err := KPPreviewReconciliation(cmd)
++		require.NoError(t, err)
++		cmd.ExpectedState = p.State
++		return cmd
++	}
++	apply := func(cmd KPReconcileCommand) *KPReconciliation {
++		r, err := KPApplyReconciliation(preview(cmd), 1)
++		require.NoError(t, err)
++		return r
++	}
++	wallet := func() KPWallet {
++		var w KPWallet
++		require.NoError(t, db.First(&w, "user_id = ?", u.Id).Error)
++		return w
++	}
++	first := reserve("reconcile-first")
++	hold := command(first, "hold", "reconcile-hold")
++	_, err := KPPreviewReconciliation(hold)
++	require.Error(t, err, "in-flight submission must not be interrupted")
++	require.NoError(t, db.Model(first).Update("created_at", time.Now().Unix()-121).Error)
++	apply(hold)
++	paid := command(first, "settle", "reconcile-paid")
++	paid.Outcome, paid.Charge, paid.Cost, paid.Tokens = "failed", "8", "8", 108900
++	_, err = KPPreviewReconciliation(paid)
++	require.Error(t, err, "paid record needs provider identity")
++	paid.UpstreamID = "reconciliation-provider"
++	paid = preview(paid)
++	assert.Equal(t, "10.500000000000", wallet().Held, "preview must not mutate")
++	tampered := paid
++	tampered.Charge, tampered.Cost = "7", "7"
++	_, err = KPApplyReconciliation(tampered, 1)
++	require.Error(t, err, "a preview must bind the exact financial instruction")
++	_, err = KPApplyReconciliation(paid, 0)
++	require.Error(t, err)
++	// A concurrent credit invalidates the exact review, including a frozen flag change.
++	require.NoError(t, KPFreeze(u.Id, 1, true))
++	_, err = KPApplyReconciliation(paid, 1)
++	require.Error(t, err)
++	paid = preview(paid)
++	r, err := KPApplyReconciliation(paid, 1)
++	require.NoError(t, err)
++	assert.Equal(t, "-8.000000000000", r.BalanceDelta)
++	assert.Equal(t, "-10.500000000000", r.HeldDelta)
++	assert.Equal(t, "92.000000000001", wallet().Balance)
++	assert.True(t, wallet().Frozen)
++	repeated, err := KPApplyReconciliation(paid, 1)
++	require.NoError(t, err)
++	assert.Equal(t, r.ID, repeated.ID)
++	changed := paid
++	changed.Charge, changed.Cost = "7", "7"
++	_, err = KPApplyReconciliation(changed, 1)
++	require.Error(t, err, "same reference with changed money must not replay")
++	adjust := paid
++	adjust.Operation, adjust.Reference, adjust.Charge, adjust.Cost = "adjust", "reconcile-refund", "6", "6"
++	refund := apply(adjust)
++	assert.Equal(t, "2.000000000000", refund.BalanceDelta)
++	assert.Equal(t, "0.000000000000", refund.HeldDelta)
++	adjust.Reference, adjust.Charge, adjust.Cost = "reconcile-extra", "9", "9"
++	assert.Equal(t, "-3.000000000000", apply(adjust).BalanceDelta)
++	assert.Equal(t, "91.000000000001", wallet().Balance)
++	// Delayed automatic completion cannot overwrite an operator's correction.
++	require.NoError(t, KPFinish(first.ID, 108900, "https://example.invalid/late", "late response", false))
++	assert.Equal(t, "91.000000000001", wallet().Balance)
++	for _, invalid := range []KPReconcileCommand{
++		{TaskID: first.ID, Operation: "adjust", Reference: "reconcile-invalid", Evidence: paid.Evidence, Outcome: "failed", Charge: "8", Cost: "9"},
++		{TaskID: first.ID, Operation: "adjust", Reference: "reconcile-invalid", Evidence: paid.Evidence, Outcome: "succeeded", Charge: "8", Cost: "8", Tokens: 100},
++		{TaskID: first.ID, Operation: "adjust", Reference: "reconcile-invalid", Evidence: paid.Evidence, Outcome: "failed", Charge: "101", Cost: "101"},
++		{TaskID: first.ID, Operation: "adjust", Reference: "reconcile-invalid", Evidence: paid.Evidence, Outcome: "failed", Charge: "-1", Cost: "-1"},
++	} {
++		_, err = KPPreviewReconciliation(invalid)
++		require.Error(t, err)
++	}
++	require.NoError(t, KPFreeze(u.Id, 1, false))
++	second := reserve("reconcile-second")
++	require.NoError(t, KPMarkUncertain(second.ID, "Lost submission response"))
++	bind := command(second, "bind", "reconcile-bind")
++	bind.UpstreamID = paid.UpstreamID
++	_, err = KPPreviewReconciliation(bind)
++	require.Error(t, err, "provider identity cannot be reused")
++	bind.UpstreamID = "reconciliation-recovered"
++	apply(bind)
++	holdSecond := command(second, "hold", "reconcile-stop-poll")
++	apply(holdSecond)
++	require.Error(t, KPFinish(second.ID, 108900, "https://example.invalid/late", "late response", false))
++	assert.Equal(t, "10.500000000000", wallet().Held)
++	// Two administrators preview the same state, only one can change the balance.
++	cmdA := command(second, "settle", "reconcile-concurrent-a")
++	cmdA.Outcome, cmdA.Charge, cmdA.Cost = "failed", "2.000000000001", "2.000000000001"
++	cmdA = preview(cmdA)
++	cmdB := cmdA
++	cmdB.Reference = "reconcile-concurrent-b"
++	cmdB = preview(cmdB)
++	start := make(chan struct{})
++	results := make(chan error, 2)
++	var wg sync.WaitGroup
++	for _, cmd := range []KPReconcileCommand{cmdA, cmdB} {
++		wg.Add(1)
++		go func(cmd KPReconcileCommand) {
++			defer wg.Done()
++			<-start
++			_, e := KPApplyReconciliation(cmd, 1)
++			results <- e
++		}(cmd)
++	}
++	close(start)
++	wg.Wait()
++	close(results)
++	successes := 0
++	for e := range results {
++		if e == nil {
++			successes++
++		}
++	}
++	require.Equal(t, 1, successes)
++	assert.Equal(t, "89.000000000000", wallet().Balance)
++	assert.Equal(t, "0.000000000000", wallet().Held)
++	var keyState KPKeyLimit
++	require.NoError(t, db.First(&keyState, "token_id = ?", key.Id).Error)
++	assert.Equal(t, "11.000000000001", keyState.Spent)
++	// Upgrade from the original prepaid schema, then repeat with populated data.
++	require.NoError(t, db.Migrator().DropTable(&KPUpstreamBinding{}))
++	require.NoError(t, KPMigrate(db))
++	require.NoError(t, KPMigrate(db))
++	var binding KPUpstreamBinding
++	require.NoError(t, db.First(&binding, "upstream_id = ?", paid.UpstreamID).Error)
++	assert.Equal(t, first.ID, binding.TaskID)
++	var audit KPReconciliation
++	require.NoError(t, db.First(&audit, r.ID).Error)
++	assert.Equal(t, *r, audit, "correction must preserve the original audit")
++	assert.Equal(t, "89.000000000000", wallet().Balance)
++	// Key limit changes also invalidate previews and excessive billing keeps the hold.
++	third := reserve("reconcile-third")
++	require.NoError(t, KPMarkUncertain(third.ID, "Synthetic pending"))
++	zero := command(third, "settle", "reconcile-zero")
++	zero.Outcome, zero.Charge, zero.Cost = "failed", "0", "0"
++	zero = preview(zero)
++	require.NoError(t, KPSetKeyLimit(u.Id, key.Id, "22"))
++	_, err = KPApplyReconciliation(zero, 1)
++	require.Error(t, err)
++	tooMuch := zero
++	tooMuch.Charge, tooMuch.Cost, tooMuch.UpstreamID = "12", "12", "reconcile-limit-provider"
++	_, err = KPPreviewReconciliation(tooMuch)
++	require.Error(t, err)
++	assert.Equal(t, "10.500000000000", wallet().Held)
++	apply(zero)
++	assert.Equal(t, "0.000000000000", wallet().Held)
++}

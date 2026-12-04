@@ -1,0 +1,19 @@
+[
+  "main.go",
+  "model/main.go",
+  "model/token.go",
+  "model/keyportal.go",
+  "model/keyportal_test.go",
+  "middleware/auth.go",
+  "middleware/auth_test.go",
+  "service/keyportal.go",
+  "controller/keyportal.go",
+  "router/main.go",
+  "router/plugin-router.go",
+  "router/keyportal-router.go",
+  "router/keyportal_test.go",
+  "service/keyportal_test.go",
+  "model/keyportal_reconciliation.go",
+  "controller/keyportal_reconciliation.go",
+  "model/keyportal_reconciliation_test.go"
+]

@@ -1,0 +1,16 @@
+{
+  "name": "keyportal",
+  "version": "0.1.0-local",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24 <25" },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "mock": "node src/mock-upstream.mjs",
+    "workspace:check": "node scripts/check-workspace.mjs",
+    "setup:local": "node scripts/setup-local.mjs",
+    "test:integration": "node tests/gateway.integration.mjs",
+    "start:local": "pwsh.exe -NoProfile -File scripts/start-local.ps1",
+    "stop:local": "pwsh.exe -NoProfile -File scripts/stop-local.ps1"
+  }
+}

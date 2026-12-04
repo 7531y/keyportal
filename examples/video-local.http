@@ -1,0 +1,20 @@
+# 本机合成验收专用。子Key请在本地客户页面创建，不填写母Key。
+# 该接口不生成实际视频。返回任务ID应填入下方task_id变量。
+@base = http://127.0.0.1:5400/v1
+@sub_key = YOUR_LOCAL_SUB_KEY
+@task_id = YOUR_PUBLIC_TASK_ID
+
+POST {{base}}/contents/generations/tasks
+Authorization: Bearer {{sub_key}}
+Content-Type: application/json
+
+{
+  "model": "cdance2.0-fast-0807",
+  "content": [{"type": "text", "text": "纯白背景上，一只红色陶瓷杯缓慢旋转。固定机位，柔和光线，无人物。"}],
+  "duration": 5,
+  "generate_audio": false
+}
+
+### 查询本站任务ID
+GET {{base}}/contents/generations/tasks/{{task_id}}
+Authorization: Bearer {{sub_key}}

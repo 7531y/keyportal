@@ -1,0 +1,33 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { LocalApi, baseUrl } from './local-api.mjs';
+const dir='D:/CodexData/KeyPortal-Public/live-pilot/20261112-first-live';
+const privateFile='D:/CodexData/KeyPortal-Public/secrets/20261112-first-live.json';
+const secrets=JSON.parse(readFileSync(privateFile,'utf8'));
+if (secrets.isolationProbeKey) throw new Error('Isolation probe already recorded; inspect isolation-inspection.json instead of creating another token.');
+const admin=new LocalApi(), defaultClient=new LocalApi(), liveClient=new LocalApi();
+const local=JSON.parse(readFileSync('D:/CodexData/KeyPortal-Public/secrets/local-accounts.json','utf8'));
+await admin.login(local.admin); await defaultClient.login(local.customer); await liveClient.login(secrets.users[0]);
+const catalog=(await liveClient.ok('GET','/api/user/models')).data;
+const scoped=(await liveClient.ok('GET','/api/user/models?group=kp-live-pilot')).data;
+const unavailable=(await defaultClient.ok('GET','/api/user/models?group=kp-live-pilot')).data;
+const channels=(await admin.ok('GET','/api/channel/?p=1&page_size=100')).data.items;
+const channel=channels.find(c=>c.id===secrets.channelId);
+const result={date:new Date().toISOString(),catalog,scoped,checks:[],assertionCorrection:'The initial catalog assertion was too strict: New API lists models across all groups selectable by that user. The pilot group remains distinct.'};
+result.checks.push({name:'live group catalog contains only four intended models',passed:scoped.length===4&&scoped.every(m=>m.startsWith('cdance'))});
+result.checks.push({name:'default user cannot list live group models',passed:unavailable.length===0});
+result.checks.push({name:'live channel belongs only to pilot group',passed:channel.group==='kp-live-pilot'});
+const name='pilot-forged-live-group';
+await defaultClient.ok('POST','/api/token/',{name,expired_time:-1,remain_quota:500,unlimited_quota:false,model_limits_enabled:true,model_limits:'cdance2.5-0807',group:'kp-live-pilot'});
+const token=(await defaultClient.ok('GET','/api/token/?p=1&page_size=100')).data.items.find(t=>t.name===name);
+const key=(await defaultClient.ok('POST',`/api/token/${token.id}/key`)).data.key;
+secrets.isolationProbeKey={id:token.id,key};writeFileSync(privateFile,JSON.stringify(secrets,null,2));
+const before=JSON.parse(readFileSync(dir+'/budget.json','utf8')).attempts.length;
+try {
+ const request={model:'cdance2.5-0807',duration:5,resolution:'720p',ratio:'16:9',generate_audio:false,seed:111299,content:[{type:'text',text:'A red ceramic cup stands on a wooden table in daylight.'}]};
+ const response=await fetch(baseUrl+'/v1/contents/generations/tasks',{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:JSON.stringify(request),redirect:'error',signal:AbortSignal.timeout(20000)});
+ const data=await response.json();
+ const after=JSON.parse(readFileSync(dir+'/budget.json','utf8')).attempts.length;
+ result.checks.push({name:'forged token group is rejected before channel selection',passed:response.status===403&&after===before&&/group|分组/i.test(data.error?.message || ''),httpStatus:response.status,errorCode:data.error?.code,message:data.error?.message,forwarded:after-before});
+} finally {await defaultClient.ok('PUT','/api/token/?status_only=true',{id:token.id,status:2});}
+writeFileSync(dir+'/isolation-inspection.json',JSON.stringify(result,null,2));
+console.log(JSON.stringify(result));

@@ -1,0 +1,19 @@
+{
+  "provider": "ctyun-edge-ai-gateway",
+  "underlyingModelProvider": "volcengine",
+  "confirmedByUser": "2026-11-12",
+  "baseUrl": "https://ai.ctaigw.cn/v1",
+  "documentationUrl": "https://docs.qq.com/doc/DYU9HQnNST29tV0Z6?nlc=1",
+  "taskPath": "/contents/generations/tasks",
+  "supportsTaskCancellation": false,
+  "credentialFile": "D:/CodexData/KeyPortal/secrets/upstream.json",
+  "liveEnabled": false,
+  "billingMode": "undecided",
+  "models": [
+    "cdance2.5-0807",
+    "cdance2.0-0807",
+    "cdance2.0-fast-0807",
+    "cdance2.0-mini-0807"
+  ],
+  "notes": "Base URL, task paths and Bearer authentication read from user-supplied guide. Real credentials, model activation, prices and live compatibility remain unverified."
+}

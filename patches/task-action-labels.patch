@@ -1,0 +1,64 @@
+--- a/web/src/features/usage-logs/constants.ts
++++ b/web/src/features/usage-logs/constants.ts
+@@ -306,6 +306,15 @@
+   },
+ }
+ 
++// The task API normalizes persisted legacy names using constant/task.go.
++Object.assign(TASK_ACTION_MAPPINGS, {
++  image_to_video: TASK_ACTION_MAPPINGS[TASK_ACTIONS.GENERATE],
++  text_to_video: TASK_ACTION_MAPPINGS[TASK_ACTIONS.TEXT_GENERATE],
++  first_tail_to_video: TASK_ACTION_MAPPINGS[TASK_ACTIONS.FIRST_TAIL_GENERATE],
++  reference_to_video: TASK_ACTION_MAPPINGS[TASK_ACTIONS.REFERENCE_GENERATE],
++  remix: TASK_ACTION_MAPPINGS[TASK_ACTIONS.REMIX_GENERATE],
++})
++
+ /**
+  * Task status mappings
+  */
+--- /dev/null
++++ b/web/src/features/usage-logs/lib/__tests__/task-actions.test.ts
+@@ -0,0 +1,43 @@
++/*
++Copyright (C) 2023-2026 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++import { describe, expect, test } from 'vitest'
++
++import { taskActionMapper } from '../mappers'
++
++describe('task action labels', () => {
++  test.each([
++    ['text_to_video', 'textGenerate', 'Text to Video'],
++    ['image_to_video', 'generate', 'Image to Video'],
++    ['first_tail_to_video', 'firstTailGenerate', 'First/Last Frame to Video'],
++    ['reference_to_video', 'referenceGenerate', 'Reference Video'],
++    ['remix', 'remixGenerate', 'Video Remix'],
++  ])(
++    'labels canonical %s and its persisted legacy action',
++    (canonical, legacy, label) => {
++      expect(taskActionMapper.getLabel(canonical)).toBe(label)
++      expect(taskActionMapper.getLabel(legacy)).toBe(label)
++      expect(taskActionMapper.getVariant(canonical)).toBe('blue')
++    }
++  )
++
++  test('preserves the fallback for unknown platform actions', () => {
++    expect(taskActionMapper.getLabel('unrecognized_action')).toBe('Unknown')
++    expect(taskActionMapper.getVariant('unrecognized_action')).toBe('neutral')
++  })
++})

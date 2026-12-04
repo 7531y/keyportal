@@ -1,0 +1,17 @@
+{
+  "project": "KeyPortal",
+  "publication_date": "2026-12-04",
+  "development_baseline_date": "2026-11-13",
+  "development_baseline_commit": "008ee50460f0bd7ab6fb4a1fdfbcd76914f8c9ac",
+  "upstream_commit": "48a6c87f9e7757fdc58e5be9bcb4f8281ad0dfd0",
+  "backend_source_files": 17,
+  "frontend_source_files": 35,
+  "export_type": "clean source snapshot without private git history or operational data",
+  "packaging_changes": [
+    "Public Windows workspace uses KeyPortal-Public directories",
+    "Historical paid runners require explicit opt-in and external key-file path",
+    "Public handoff and development documentation replaces private operating notes",
+    "Materialized customization sources included beside reproducible patches",
+    "Public database matrix uses distinct kp-public-test container names"
+  ]
+}
